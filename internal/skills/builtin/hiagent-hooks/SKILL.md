@@ -5,19 +5,22 @@ description: Use when the user wants to add, write, debug, or configure a HiAgen
 
 # HiAgent Hooks
 
-Hooks are user-defined commands in `hiagent.json` that fire at specific points
-during execution, giving deterministic control over tool behavior. They run
-before permission checks and only on the top-level agent's tool calls.
-Sub-agent calls such as `task` and `agentic_fetch` are not intercepted,
-though the sub-agent tool call itself is.
-
-For the full reference, see `docs/hooks/README.md`. This skill covers what you
-need to author correct hooks.
+Hooks are user-defined commands in `hiagent.json`. They observe the top-level
+session lifecycle and tool calls, including the caller's invocation of `agent`
+or `agentic_fetch`. `PreToolUse` can also control tool behavior before permission
+checks.
 
 ## Supported Events
 
-Only `PreToolUse` is currently supported. Event names are case-insensitive and
-accept snake_case (`PreToolUse`, `pretooluse`, `pre_tool_use` all work).
+Event names are case-insensitive and accept snake_case.
+
+| Events | When they run |
+| --- | --- |
+| `PreToolUse`, `PostToolUse`, `PostToolUseFailure` | Before execution, or after success or failure |
+| `SessionStart`, `SessionEnd` | After creation or deletion of a top-level session |
+| `TurnStart`, `TurnEnd` | Around a top-level model turn |
+| `PermissionRequest`, `PermissionDecision` | Around a permission check, including automatic approval |
+| `PreCompact`, `PostCompact` | Around manual or automatic context compaction |
 
 ## Configuration
 
@@ -71,9 +74,14 @@ JSON on stdin:
 }
 ```
 
+Lifecycle events include a `details` object. Tool outcomes provide the call ID
+and text output, and permission events provide the action and status. Turn and
+compaction outcomes include `status` and include `error` when applicable.
+
 ## Output
 
-Communicate back via exit code with stderr, or JSON on stdout.
+For `PreToolUse`, communicate back via exit code with stderr, or JSON on stdout.
+Other events run as observers, and their results do not change agent behavior.
 
 | Exit Code | Meaning                                                   |
 | --------- | --------------------------------------------------------- |

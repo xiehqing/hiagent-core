@@ -52,7 +52,7 @@ func (w *AppWorkspace) ListSessions(ctx context.Context) ([]session.Session, err
 }
 
 func (w *AppWorkspace) SaveSession(ctx context.Context, sess session.Session) (session.Session, error) {
-	return w.app.Sessions.Save(ctx, sess)
+	return w.app.Sessions.Rename(ctx, sess.ID, sess.Title)
 }
 
 func (w *AppWorkspace) DeleteSession(ctx context.Context, sessionID string) error {
@@ -87,7 +87,7 @@ func (w *AppWorkspace) AgentRun(ctx context.Context, sessionID, prompt string, a
 	if w.app.AgentCoordinator == nil {
 		return errors.New("agent coordinator not initialized")
 	}
-	_, err := w.app.AgentCoordinator.Run(ctx, sessionID, prompt, attachments...)
+	_, err := w.app.AgentCoordinator.Run(agent.WithBackgroundJobReports(ctx), sessionID, prompt, attachments...)
 	return err
 }
 

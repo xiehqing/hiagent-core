@@ -16,14 +16,15 @@ import (
 var agentToolDescription []byte
 
 type AgentParams struct {
-	Prompt string `json:"prompt" description:"The task for the agent to perform"`
+	Prompt     string `json:"prompt" description:"The task for the agent to perform"`
+	Background bool   `json:"background,omitempty" description:"Run asynchronously and return a task ID for agent_task"`
 }
 
 const (
 	AgentToolName = "agent"
 )
 
-func (c *coordinator) agentTool(ctx context.Context) (fantasy.AgentTool, error) {
+func (c *coordinator) agentTool(ctx context.Context, enableTaskControl bool) (fantasy.AgentTool, error) {
 	agentCfg, ok := c.cfg.Config().Agents[config.AgentTask]
 	if !ok {
 		return nil, errors.New("task agent not configured")
@@ -55,13 +56,20 @@ func (c *coordinator) agentTool(ctx context.Context) (fantasy.AgentTool, error) 
 				return fantasy.ToolResponse{}, errors.New("agent message id missing from context")
 			}
 
-			return c.runSubAgent(ctx, subAgentParams{
+			task := subAgentParams{
 				Agent:          agent,
 				SessionID:      sessionID,
 				AgentMessageID: agentMessageID,
 				ToolCallID:     call.ID,
 				Prompt:         params.Prompt,
 				SessionTitle:   "New Agent Session",
-			})
+			}
+			if params.Background {
+				if !enableTaskControl {
+					return fantasy.NewTextErrorResponse("Background subagents require the agent_task tool."), nil
+				}
+				return c.startSubAgent(ctx, task)
+			}
+			return c.runSubAgent(ctx, task)
 		}), nil
 }

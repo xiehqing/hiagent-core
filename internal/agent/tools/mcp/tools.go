@@ -23,6 +23,7 @@ type ToolResult struct {
 	Content   string
 	Data      []byte
 	MediaType string
+	IsError   bool
 }
 
 var allTools = csync.NewMap[string, []*Tool]()
@@ -51,10 +52,6 @@ func RunTool(ctx context.Context, cfg *config.ConfigStore, name, toolName string
 		return ToolResult{}, err
 	}
 
-	if len(result.Content) == 0 {
-		return ToolResult{Type: "text", Content: ""}, nil
-	}
-
 	var textParts []string
 	var imageData []byte
 	var imageMimeType string
@@ -81,6 +78,16 @@ func RunTool(ctx context.Context, cfg *config.ConfigStore, name, toolName string
 	}
 
 	textContent := strings.Join(textParts, "\n")
+	if textContent == "" && result.StructuredContent != nil {
+		data, err := json.Marshal(result.StructuredContent)
+		if err != nil {
+			return ToolResult{}, fmt.Errorf("encode structured MCP output: %w", err)
+		}
+		textContent = string(data)
+	}
+	if result.IsError {
+		return ToolResult{Type: "text", Content: textContent, IsError: true}, nil
+	}
 
 	// We need to make sure the data is base64
 	// when using something like docker + playwright the data was not returned correctly.

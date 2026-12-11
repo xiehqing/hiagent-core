@@ -2227,7 +2227,7 @@ const docTemplate = `{
                 "tags": [
                     "sessions"
                 ],
-                "summary": "Update session",
+                "summary": "Rename session",
                 "parameters": [
                     {
                         "type": "string",
@@ -2244,12 +2244,12 @@ const docTemplate = `{
                         "required": true
                     },
                     {
-                        "description": "Updated session",
+                        "description": "Updated session title",
                         "name": "request",
                         "in": "body",
                         "required": true,
                         "schema": {
-                            "$ref": "#/definitions/proto.Session"
+                            "$ref": "#/definitions/proto.SessionTitle"
                         }
                     }
                 ],
@@ -3491,6 +3491,17 @@ const docTemplate = `{
                 },
                 "updated_at": {
                     "type": "integer"
+                }
+            }
+        },
+        "proto.SessionTitle": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string"
+                },
+                "title": {
+                    "type": "string"
                 }
             }
         },

@@ -160,7 +160,7 @@ func (w *ClientWorkspace) ListAllUserMessages(ctx context.Context) ([]message.Me
 // -- Agent --
 
 func (w *ClientWorkspace) AgentRun(ctx context.Context, sessionID, prompt string, attachments ...message.Attachment) error {
-	return w.client.SendMessage(ctx, w.workspaceID(), sessionID, prompt, attachments...)
+	return w.client.SendInteractiveMessage(ctx, w.workspaceID(), sessionID, prompt, attachments...)
 }
 
 func (w *ClientWorkspace) AgentCancel(sessionID string) {

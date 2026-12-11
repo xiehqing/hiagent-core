@@ -179,6 +179,13 @@ type MCPConfig struct {
 
 	// TODO: maybe make it possible to get the value from the env
 	Headers map[string]string `json:"headers,omitempty" jsonschema:"description=HTTP headers for HTTP/SSE MCP servers"`
+	OAuth   *MCPOAuthConfig   `json:"oauth,omitempty" jsonschema:"description=Enable browser OAuth for a remote MCP server"`
+}
+
+type MCPOAuthConfig struct {
+	ClientID     string `json:"client_id,omitempty" jsonschema:"description=Pre-registered OAuth client ID. Omit to use dynamic client registration"`
+	ClientSecret string `json:"client_secret,omitempty" jsonschema:"description=Optional pre-registered client secret or environment reference"`
+	CallbackPort int    `json:"callback_port,omitempty" jsonschema:"description=Loopback port registered with the provider. Omit to select an available port"`
 }
 
 type MCPs map[string]MCPConfig
@@ -208,15 +215,16 @@ func (m MCPConfig) ResolvedEnv() []string {
 
 func (m MCPConfig) ResolvedHeaders() map[string]string {
 	resolver := NewShellVariableResolver(env.New())
-	for e, v := range m.Headers {
-		var err error
-		m.Headers[e], err = resolver.ResolveValue(v)
+	headers := make(map[string]string, len(m.Headers))
+	for name, value := range m.Headers {
+		resolved, err := resolver.ResolveValue(value)
 		if err != nil {
-			slog.Error("Error resolving header variable", "error", err, "variable", e, "value", v)
+			slog.Error("Error resolving header variable", "error", err, "header", name)
 			continue
 		}
+		headers[name] = resolved
 	}
-	return m.Headers
+	return headers
 }
 
 type LSPConfig struct {
@@ -304,23 +312,39 @@ func (Attribution) JSONSchemaExtend(schema *jsonschema.Schema) {
 }
 
 type Options struct {
-	ContextPaths              []string     `json:"context_paths,omitempty" jsonschema:"description=Paths to files containing context information for the AI,example=.cursorrules,example=HIAGENT.md"`
-	SkillsPaths               []string     `json:"skills_paths,omitempty" jsonschema:"description=Paths to directories containing Agent Skills (folders with SKILL.md files),example=~/.config/hiagent/skills,example=./skills"`
-	TUI                       *TUIOptions  `json:"tui,omitempty" jsonschema:"description=Terminal user interface options"`
-	Debug                     bool         `json:"debug,omitempty" jsonschema:"description=Enable debug logging,default=false"`
-	DebugLSP                  bool         `json:"debug_lsp,omitempty" jsonschema:"description=Enable debug logging for LSP servers,default=false"`
-	DisableAutoSummarize      bool         `json:"disable_auto_summarize,omitempty" jsonschema:"description=Disable automatic conversation summarization,default=false"`
-	DataDirectory             string       `json:"data_directory,omitempty" jsonschema:"description=Directory for storing application data (relative to working directory),default=.hi_agent,example=.hi_agent"` // Relative to the cwd
-	DisabledTools             []string     `json:"disabled_tools,omitempty" jsonschema:"description=List of built-in or SDK custom tools to disable and hide from the agent,example=bash,example=sourcegraph"`
-	DisableProviderAutoUpdate bool         `json:"disable_provider_auto_update,omitempty" jsonschema:"description=Disable providers auto-update,default=false"`
-	DisableDefaultProviders   bool         `json:"disable_default_providers,omitempty" jsonschema:"description=Ignore all default/embedded providers. When enabled, providers must be fully specified in the config file with base_url, models, and api_key - no merging with defaults occurs,default=false"`
-	Attribution               *Attribution `json:"attribution,omitempty" jsonschema:"description=Attribution settings for generated content"`
-	DisableMetrics            bool         `json:"disable_metrics,omitempty" jsonschema:"description=Disable sending metrics,default=false"`
-	InitializeAs              string       `json:"initialize_as,omitempty" jsonschema:"description=Name of the context file to create/update during project initialization,default=AGENTS.md,example=AGENTS.md,example=HIAGENT.md,example=CLAUDE.md,example=docs/LLMs.md"`
-	AutoLSP                   *bool        `json:"auto_lsp,omitempty" jsonschema:"description=Automatically setup LSPs based on root markers,default=true"`
-	Progress                  *bool        `json:"progress,omitempty" jsonschema:"description=Show indeterminate progress updates during long operations,default=true"`
-	DisableNotifications      bool         `json:"disable_notifications,omitempty" jsonschema:"description=Disable desktop notifications,default=false"`
-	DisabledSkills            []string     `json:"disabled_skills,omitempty" jsonschema:"description=List of skill names to disable and hide from the agent,example=hiagent-config"`
+	ContextPaths              []string           `json:"context_paths,omitempty" jsonschema:"description=Paths to files containing context information for the AI,example=.cursorrules,example=HIAGENT.md"`
+	SkillsPaths               []string           `json:"skills_paths,omitempty" jsonschema:"description=Paths to directories containing Agent Skills (folders with SKILL.md files),example=~/.config/hiagent/skills,example=./skills"`
+	TUI                       *TUIOptions        `json:"tui,omitempty" jsonschema:"description=Terminal user interface options"`
+	Debug                     bool               `json:"debug,omitempty" jsonschema:"description=Enable debug logging,default=false"`
+	DebugLSP                  bool               `json:"debug_lsp,omitempty" jsonschema:"description=Enable debug logging for LSP servers,default=false"`
+	DisableAutoSummarize      bool               `json:"disable_auto_summarize,omitempty" jsonschema:"description=Disable automatic conversation summarization,default=false"`
+	AutoSummarizeThreshold    *int               `json:"auto_summarize_threshold,omitempty" jsonschema:"description=Context usage percentage at which automatic compaction begins,minimum=1,maximum=99"`
+	Compaction                *CompactionOptions `json:"compaction,omitempty" jsonschema:"description=Options for preserving recent conversation during compaction"`
+	DataDirectory             string             `json:"data_directory,omitempty" jsonschema:"description=Directory for storing application data (relative to working directory),default=.hi_agent,example=.hi_agent"` // Relative to the cwd
+	DisabledTools             []string           `json:"disabled_tools,omitempty" jsonschema:"description=List of built-in or SDK custom tools to disable and hide from the agent,example=bash,example=sourcegraph"`
+	DisableProviderAutoUpdate bool               `json:"disable_provider_auto_update,omitempty" jsonschema:"description=Disable providers auto-update,default=false"`
+	DisableDefaultProviders   bool               `json:"disable_default_providers,omitempty" jsonschema:"description=Ignore all default/embedded providers. When enabled, providers must be fully specified in the config file with base_url, models, and api_key - no merging with defaults occurs,default=false"`
+	Attribution               *Attribution       `json:"attribution,omitempty" jsonschema:"description=Attribution settings for generated content"`
+	DisableMetrics            bool               `json:"disable_metrics,omitempty" jsonschema:"description=Disable sending metrics,default=false"`
+	InitializeAs              string             `json:"initialize_as,omitempty" jsonschema:"description=Name of the context file to create/update during project initialization,default=AGENTS.md,example=AGENTS.md,example=HIAGENT.md,example=CLAUDE.md,example=docs/LLMs.md"`
+	AutoLSP                   *bool              `json:"auto_lsp,omitempty" jsonschema:"description=Automatically setup LSPs based on root markers,default=true"`
+	Progress                  *bool              `json:"progress,omitempty" jsonschema:"description=Show indeterminate progress updates during long operations,default=true"`
+	DisableNotifications      bool               `json:"disable_notifications,omitempty" jsonschema:"description=Disable desktop notifications,default=false"`
+	DisabledSkills            []string           `json:"disabled_skills,omitempty" jsonschema:"description=List of skill names to disable and hide from the agent,example=hiagent-config"`
+}
+
+type CompactionOptions struct {
+	TailTokens *int64 `json:"tail_tokens,omitempty" jsonschema:"description=Approximate token budget for complete recent turns,minimum=0"`
+}
+
+func (c *Config) validateCompaction() error {
+	if threshold := c.Options.AutoSummarizeThreshold; threshold != nil && (*threshold < 1 || *threshold > 99) {
+		return fmt.Errorf("options.auto_summarize_threshold must be between 1 and 99")
+	}
+	if opts := c.Options.Compaction; opts != nil && opts.TailTokens != nil && *opts.TailTokens < 0 {
+		return fmt.Errorf("options.compaction.tail_tokens must be nonnegative")
+	}
+	return nil
 }
 
 type Agent struct {
@@ -535,11 +559,13 @@ const maxRecentModelsPerType = 5
 func allToolNames() []string {
 	return []string{
 		"agent",
+		"agent_task",
 		"bash",
 		"hiagent_info",
 		"hiagent_logs",
 		"job_output",
 		"job_kill",
+		"job_list",
 		"download",
 		"edit",
 		"multiedit",

@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"slices"
 
 	"charm.land/fantasy"
@@ -128,12 +129,23 @@ func (m *Tool) Run(ctx context.Context, params fantasy.ToolCall) (fantasy.ToolRe
 	if err != nil {
 		return fantasy.NewTextErrorResponse(err.Error()), nil
 	}
+	result.Content, err = limitMCPOutput(m.cfg.Config().Options.DataDirectory, result.Content)
+	if err != nil {
+		slog.Warn("Could not save full MCP tool output", "tool", m.Name(), "error", err)
+	}
+	if result.IsError {
+		return fantasy.NewTextErrorResponse(result.Content), nil
+	}
 
 	switch result.Type {
 	case "image", "media":
 		if !GetSupportsImagesFromContext(ctx) {
 			modelName := GetModelNameFromContext(ctx)
-			return fantasy.NewTextErrorResponse(fmt.Sprintf("This model (%s) does not support image data.", modelName)), nil
+			note := fmt.Sprintf("This model (%s) does not support the returned media.", modelName)
+			if result.Content == "" {
+				return fantasy.NewTextErrorResponse(note), nil
+			}
+			return fantasy.NewTextResponse(result.Content + "\n\n" + note), nil
 		}
 
 		var response fantasy.ToolResponse

@@ -336,6 +336,14 @@ func (c *Client) UpdateAgent(ctx context.Context, id string) error {
 
 // SendMessage sends a message to the agent for a workspace.
 func (c *Client) SendMessage(ctx context.Context, id string, sessionID, prompt string, attachments ...message.Attachment) error {
+	return c.sendMessage(ctx, id, sessionID, prompt, false, attachments)
+}
+
+func (c *Client) SendInteractiveMessage(ctx context.Context, id, sessionID, prompt string, attachments ...message.Attachment) error {
+	return c.sendMessage(ctx, id, sessionID, prompt, true, attachments)
+}
+
+func (c *Client) sendMessage(ctx context.Context, id, sessionID, prompt string, reportJobs bool, attachments []message.Attachment) error {
 	protoAttachments := make([]proto.Attachment, len(attachments))
 	for i, a := range attachments {
 		protoAttachments[i] = proto.Attachment{
@@ -346,9 +354,10 @@ func (c *Client) SendMessage(ctx context.Context, id string, sessionID, prompt s
 		}
 	}
 	rsp, err := c.post(ctx, fmt.Sprintf("/workspaces/%s/agent", id), nil, jsonBody(proto.AgentMessage{
-		SessionID:   sessionID,
-		Prompt:      prompt,
-		Attachments: protoAttachments,
+		SessionID:            sessionID,
+		Prompt:               prompt,
+		Attachments:          protoAttachments,
+		ReportBackgroundJobs: reportJobs,
 	}), http.Header{"Content-Type": []string{"application/json"}})
 	if err != nil {
 		return fmt.Errorf("failed to send message to agent: %w", err)
@@ -555,9 +564,10 @@ func jsonBody(v any) *bytes.Buffer {
 	return b
 }
 
-// SaveSession updates a session in a workspace, returning a proto type.
+// SaveSession updates the title of a session in a workspace.
 func (c *Client) SaveSession(ctx context.Context, id string, sess proto.Session) (*proto.Session, error) {
-	rsp, err := c.put(ctx, fmt.Sprintf("/workspaces/%s/sessions/%s", id, sess.ID), nil, jsonBody(sess), http.Header{"Content-Type": []string{"application/json"}})
+	request := proto.SessionTitle{ID: sess.ID, Title: sess.Title}
+	rsp, err := c.put(ctx, fmt.Sprintf("/workspaces/%s/sessions/%s", id, sess.ID), nil, jsonBody(request), http.Header{"Content-Type": []string{"application/json"}})
 	if err != nil {
 		return nil, fmt.Errorf("failed to save session: %w", err)
 	}

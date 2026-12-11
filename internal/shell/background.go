@@ -2,6 +2,7 @@ package shell
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -50,6 +51,7 @@ type BackgroundShell struct {
 	Description string
 	Shell       *Shell
 	WorkingDir  string
+	Scope       JobScope
 	ctx         context.Context
 	cancel      context.CancelFunc
 	stdout      *syncBuffer
@@ -57,11 +59,18 @@ type BackgroundShell struct {
 	done        chan struct{}
 	exitErr     error
 	completedAt atomic.Int64 // Unix timestamp when job completed (0 if still running)
+	reported    atomic.Bool
+}
+
+type JobScope struct {
+	WorkspaceID string
+	SessionID   string
 }
 
 // BackgroundShellManager manages background shell instances.
 type BackgroundShellManager struct {
 	shells *csync.Map[string, *BackgroundShell]
+	mu     sync.Mutex
 }
 
 var (
@@ -87,6 +96,12 @@ func GetBackgroundShellManager() *BackgroundShellManager {
 
 // Start creates and starts a new background shell with the given command.
 func (m *BackgroundShellManager) Start(ctx context.Context, workingDir string, blockFuncs []BlockFunc, command string, description string) (*BackgroundShell, error) {
+	return m.StartForSession(ctx, JobScope{}, workingDir, blockFuncs, command, description)
+}
+
+func (m *BackgroundShellManager) StartForSession(ctx context.Context, scope JobScope, workingDir string, blockFuncs []BlockFunc, command string, description string) (*BackgroundShell, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	// Check job limit
 	if m.shells.Len() >= MaxBackgroundJobs {
 		return nil, fmt.Errorf("maximum number of background jobs (%d) reached. Please terminate or wait for some jobs to complete", MaxBackgroundJobs)
@@ -106,6 +121,7 @@ func (m *BackgroundShellManager) Start(ctx context.Context, workingDir string, b
 		Command:     command,
 		Description: description,
 		WorkingDir:  workingDir,
+		Scope:       scope,
 		Shell:       shell,
 		ctx:         shellCtx,
 		cancel:      cancel,
@@ -133,6 +149,14 @@ func (m *BackgroundShellManager) Get(id string) (*BackgroundShell, bool) {
 	return m.shells.Get(id)
 }
 
+func (m *BackgroundShellManager) GetForSession(scope JobScope, id string) (*BackgroundShell, bool) {
+	job, ok := m.Get(id)
+	if !ok || job.Scope != scope {
+		return nil, false
+	}
+	return job, true
+}
+
 // Remove removes a background shell from the manager without terminating it.
 // This is useful when a shell has already completed and you just want to clean up tracking.
 func (m *BackgroundShellManager) Remove(id string) error {
@@ -145,21 +169,30 @@ func (m *BackgroundShellManager) Remove(id string) error {
 
 // Kill terminates a background shell by ID.
 func (m *BackgroundShellManager) Kill(id string) error {
-	shell, ok := m.shells.Take(id)
+	shell, ok := m.shells.Get(id)
 	if !ok {
 		return fmt.Errorf("background shell not found: %s", id)
 	}
 
+	shell.MarkReported()
 	shell.cancel()
 	<-shell.done
+	m.shells.CompareAndDelete(id, shell)
 	return nil
 }
 
-// BackgroundShellInfo contains information about a background shell.
-type BackgroundShellInfo struct {
-	ID          string
-	Command     string
-	Description string
+// ListForSession returns the jobs that can be inspected by a session.
+func (m *BackgroundShellManager) ListForSession(scope JobScope) []*BackgroundShell {
+	var jobs []*BackgroundShell
+	for job := range m.shells.Seq() {
+		if job.Scope == scope {
+			jobs = append(jobs, job)
+		}
+	}
+	slices.SortFunc(jobs, func(a, b *BackgroundShell) int {
+		return cmp.Or(cmp.Compare(len(a.ID), len(b.ID)), cmp.Compare(a.ID, b.ID))
+	})
+	return jobs
 }
 
 // List returns all background shell IDs.
@@ -194,8 +227,24 @@ func (m *BackgroundShellManager) Cleanup() int {
 // KillAll terminates all background shells. The provided context bounds how
 // long the function waits for each shell to exit.
 func (m *BackgroundShellManager) KillAll(ctx context.Context) {
-	shells := slices.Collect(m.shells.Seq())
-	m.shells.Reset(map[string]*BackgroundShell{})
+	m.killMatching(ctx, func(*BackgroundShell) bool { return true })
+}
+
+func (m *BackgroundShellManager) KillWorkspace(ctx context.Context, workspaceID string) {
+	m.killMatching(ctx, func(job *BackgroundShell) bool { return job.Scope.WorkspaceID == workspaceID })
+}
+
+func (m *BackgroundShellManager) killMatching(ctx context.Context, matches func(*BackgroundShell) bool) {
+	m.mu.Lock()
+	var shells []*BackgroundShell
+	for job := range m.shells.Seq() {
+		if matches(job) {
+			job.MarkReported()
+			shells = append(shells, job)
+			m.shells.CompareAndDelete(job.ID, job)
+		}
+	}
+	m.mu.Unlock()
 
 	var wg sync.WaitGroup
 	for _, shell := range shells {
@@ -208,6 +257,24 @@ func (m *BackgroundShellManager) KillAll(ctx context.Context) {
 		})
 	}
 	wg.Wait()
+}
+
+// MarkReported counts manual retrieval or cancellation as delivery.
+func (bs *BackgroundShell) MarkReported() {
+	bs.reported.Store(true)
+}
+
+// ClaimCompletion reserves delivery of the completion once it is available.
+func (bs *BackgroundShell) ClaimCompletion() bool {
+	return bs.IsDone() && bs.reported.CompareAndSwap(false, true)
+}
+
+// ExitError returns the execution error once the job has completed.
+func (bs *BackgroundShell) ExitError() error {
+	if bs.IsDone() {
+		return bs.exitErr
+	}
+	return nil
 }
 
 // GetOutput returns the current output of a background shell.

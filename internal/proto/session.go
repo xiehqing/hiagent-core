@@ -13,3 +13,9 @@ type Session struct {
 	CreatedAt        int64   `json:"created_at"`
 	UpdatedAt        int64   `json:"updated_at"`
 }
+
+// SessionTitle contains the editable fields accepted by the session update API.
+type SessionTitle struct {
+	ID    string `json:"id,omitempty"`
+	Title string `json:"title"`
+}

@@ -45,9 +45,10 @@ func (a AgentInfo) IsZero() bool {
 
 // AgentMessage represents a message sent to the agent.
 type AgentMessage struct {
-	SessionID   string       `json:"session_id"`
-	Prompt      string       `json:"prompt"`
-	Attachments []Attachment `json:"attachments,omitempty"`
+	SessionID            string       `json:"session_id"`
+	Prompt               string       `json:"prompt"`
+	Attachments          []Attachment `json:"attachments,omitempty"`
+	ReportBackgroundJobs bool         `json:"report_background_jobs,omitempty"`
 }
 
 // AgentSession represents a session with its busy status.

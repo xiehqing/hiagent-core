@@ -658,6 +658,13 @@ definitions:
       updated_at:
         type: integer
     type: object
+  proto.SessionTitle:
+    properties:
+      id:
+        type: string
+      title:
+        type: string
+    type: object
   proto.VersionInfo:
     properties:
       commit:
@@ -2198,12 +2205,12 @@ paths:
         name: sid
         required: true
         type: string
-      - description: Updated session
+      - description: Updated session title
         in: body
         name: request
         required: true
         schema:
-          $ref: '#/definitions/proto.Session'
+          $ref: '#/definitions/proto.SessionTitle'
       produces:
       - application/json
       responses:
@@ -2223,7 +2230,7 @@ paths:
           description: Internal Server Error
           schema:
             $ref: '#/definitions/proto.Error'
-      summary: Update session
+      summary: Rename session
       tags:
       - sessions
   /workspaces/{id}/sessions/{sid}/filetracker/files:

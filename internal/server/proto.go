@@ -1,10 +1,12 @@
 package server
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/xiehqing/hiagent-core/internal/backend"
 	"github.com/xiehqing/hiagent-core/internal/proto"
@@ -408,15 +410,15 @@ func (c *controllerV1) handleGetWorkspaceSessionMessages(w http.ResponseWriter, 
 	jsonEncode(w, messagesToProto(messages))
 }
 
-// handlePutWorkspaceSession updates a session.
+// handlePutWorkspaceSession updates a session title.
 //
-//	@Summary		Update session
+//	@Summary		Rename session
 //	@Tags			sessions
 //	@Accept			json
 //	@Produce		json
 //	@Param			id		path		string			true	"Workspace ID"
 //	@Param			sid		path		string			true	"Session ID"
-//	@Param			request	body		proto.Session	true	"Updated session"
+//	@Param			request	body		proto.SessionTitle	true	"Updated session title"
 //	@Success		200		{object}	proto.Session
 //	@Failure		400		{object}	proto.Error
 //	@Failure		404		{object}	proto.Error
@@ -424,15 +426,28 @@ func (c *controllerV1) handleGetWorkspaceSessionMessages(w http.ResponseWriter, 
 //	@Router			/workspaces/{id}/sessions/{sid} [put]
 func (c *controllerV1) handlePutWorkspaceSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	sessionID := r.PathValue("sid")
 
-	var sess session.Session
-	if err := json.NewDecoder(r.Body).Decode(&sess); err != nil {
+	var request proto.SessionTitle
+	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 		c.server.logError(r, "Failed to decode request", "error", err)
 		jsonError(w, http.StatusBadRequest, "failed to decode request")
 		return
 	}
+	if request.ID != "" && request.ID != sessionID {
+		jsonError(w, http.StatusBadRequest, "session ID does not match the request path")
+		return
+	}
+	if strings.TrimSpace(request.Title) == "" {
+		jsonError(w, http.StatusBadRequest, "session title is required")
+		return
+	}
 
-	saved, err := c.backend.SaveSession(r.Context(), id, sess)
+	saved, err := c.backend.RenameSession(r.Context(), id, sessionID, request.Title)
+	if errors.Is(err, sql.ErrNoRows) {
+		jsonError(w, http.StatusNotFound, "session not found")
+		return
+	}
 	if err != nil {
 		c.handleError(w, r, err)
 		return

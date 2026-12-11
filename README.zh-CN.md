@@ -121,6 +121,34 @@ go run . server --host tcp://127.0.0.1:8080
 
 仓库中的 `internal/config` 也在逐步收敛到 DB 驱动的配置存储模型。
 
+### 远程 MCP OAuth
+
+在 `hiagent.json` 的远程 MCP 配置中加入 `"oauth": {}`，即可在服务端发出 Bearer 授权请求时打开本机浏览器。Streamable HTTP 和 SSE 均支持此配置。例如：
+
+```json
+{
+  "mcp": {
+    "catalog": {
+      "type": "http",
+      "url": "https://mcp.example.com/mcp",
+      "oauth": {}
+    }
+  }
+}
+```
+
+空配置使用动态客户端注册。预注册客户端可在 `oauth` 中填写 `client_id`、可选的 `client_secret` 和 `callback_port`，回调地址为 `http://127.0.0.1:<callback_port>/callback`。未配置端口时自动选择可用端口。访问令牌保存在连接的内存中。超过 32 KiB 的 MCP 文本结果会在对话中显示摘录，完整内容写入数据目录下的 `mcp-output`。其他工具文本超过 256 KiB 时，模型也只收到摘录和 `tool-output` 下的全文路径。
+
+### 长会话压缩
+
+压缩会总结较早的消息，并按完整回合保留最近的原文。默认保留预算约为模型上下文窗口的 15%。可在 `hiagent.json` 的 `options` 中设置 `auto_summarize_threshold`（上下文占用百分比，1–99）和 `compaction.tail_tokens`（保留原文的 token 预算，设为 0 时对整个活动上下文生成摘要）。未设置百分比时，继续使用已有的自动压缩阈值。
+
+### 后台任务和 Hooks
+
+- `job_list`、`job_output` 和 `job_kill` 按工作区和会话访问后台 Shell。在交互模式中，未通过 `job_output` 领取的完成结果会以状态通知唤回当前会话。
+- `agent` 接受 `background: true` 并返回任务 ID。用 `agent_task` 的 `status`、`message`、`model` 或 `cancel` 操作管理任务。运行中的子代理会在下一次模型调用时接收消息或切换到同一提供商下的指定模型。
+- `hooks` 支持 `PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`SessionStart`、`SessionEnd`、`TurnStart`、`TurnEnd`、`PermissionRequest`、`PermissionDecision`、`PreCompact` 和 `PostCompact`。其中 `SessionStart` 和 `SessionEnd` 对应顶层会话的创建与删除。生命周期 Hook 通过标准输入接收事件 JSON，只有 `PreToolUse` 的输出可以阻止、批准或改写工具调用。
+
 ## 常用命令
 
 交互式运行：

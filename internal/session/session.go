@@ -9,8 +9,10 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/xiehqing/hiagent-core/internal/config"
 	"github.com/xiehqing/hiagent-core/internal/db"
 	"github.com/xiehqing/hiagent-core/internal/event"
+	"github.com/xiehqing/hiagent-core/internal/hooks"
 	"github.com/xiehqing/hiagent-core/internal/pubsub"
 	"github.com/zeebo/xxh3"
 )
@@ -72,7 +74,10 @@ type Service interface {
 	ListByIDs(ctx context.Context, ids []string) ([]Session, error)
 	Save(ctx context.Context, session Session) (Session, error)
 	UpdateTitleAndUsage(ctx context.Context, sessionID, title string, promptTokens, completionTokens int64, cost float64) error
-	Rename(ctx context.Context, id string, title string) error
+	RecordUsage(ctx context.Context, s Session, cost float64, summaryID string) (Session, error)
+	AddCost(ctx context.Context, sessionID string, cost float64) error
+	SetTodos(ctx context.Context, sessionID string, todos []Todo) error
+	Rename(ctx context.Context, id string, title string) (Session, error)
 	Delete(ctx context.Context, id string) error
 
 	// Agent tool session management
@@ -83,22 +88,13 @@ type Service interface {
 
 type service struct {
 	*pubsub.Broker[Session]
-	db *sql.DB
-	q  *db.Queries
+	db         *sql.DB
+	q          *db.Queries
+	hookConfig *config.ConfigStore
 }
 
 func (s *service) Create(ctx context.Context, title string) (Session, error) {
-	dbSession, err := s.q.CreateSession(ctx, db.CreateSessionParams{
-		ID:    uuid.New().String(),
-		Title: title,
-	})
-	if err != nil {
-		return Session{}, err
-	}
-	session := s.fromDBItem(dbSession)
-	s.Publish(pubsub.CreatedEvent, session)
-	event.SessionCreated()
-	return session, nil
+	return s.CreateSession(ctx, title, "")
 }
 
 // CreateSession creates a session with a specific ID.
@@ -116,6 +112,7 @@ func (s *service) CreateSession(ctx context.Context, title string, sessionID str
 	session := s.fromDBItem(dbSession)
 	s.Publish(pubsub.CreatedEvent, session)
 	event.SessionCreated()
+	s.fireLifecycleHook(ctx, session, hooks.EventSessionStart)
 	return session, nil
 }
 
@@ -176,6 +173,7 @@ func (s *service) Delete(ctx context.Context, id string) error {
 	session := s.fromDBItem(dbSession)
 	s.Publish(pubsub.DeletedEvent, session)
 	event.SessionDeleted()
+	s.fireLifecycleHook(ctx, session, hooks.EventSessionEnd)
 	return nil
 }
 
@@ -224,6 +222,41 @@ func (s *service) Save(ctx context.Context, session Session) (Session, error) {
 	return session, nil
 }
 
+func (s *service) RecordUsage(ctx context.Context, updated Session, cost float64, summaryID string) (Session, error) {
+	if err := s.q.RecordSessionUsage(ctx, updated.ID, updated.PromptTokens, updated.CompletionTokens, cost, summaryID); err != nil {
+		return Session{}, err
+	}
+	return s.publishUpdate(ctx, updated.ID)
+}
+
+func (s *service) AddCost(ctx context.Context, sessionID string, cost float64) error {
+	if err := s.q.AddSessionCost(ctx, sessionID, cost); err != nil {
+		return err
+	}
+	_, err := s.publishUpdate(ctx, sessionID)
+	return err
+}
+
+func (s *service) SetTodos(ctx context.Context, sessionID string, todos []Todo) error {
+	value, err := marshalTodos(todos)
+	if err != nil {
+		return err
+	}
+	if err := s.q.SetSessionTodos(ctx, sessionID, value); err != nil {
+		return err
+	}
+	_, err = s.publishUpdate(ctx, sessionID)
+	return err
+}
+
+func (s *service) publishUpdate(ctx context.Context, sessionID string) (Session, error) {
+	updated, err := s.Get(ctx, sessionID)
+	if err == nil {
+		s.Publish(pubsub.UpdatedEvent, updated)
+	}
+	return updated, err
+}
+
 // UpdateTitleAndUsage updates only the title and usage fields atomically.
 // This is safer than fetching, modifying, and saving the entire session.
 func (s *service) UpdateTitleAndUsage(ctx context.Context, sessionID, title string, promptTokens, completionTokens int64, cost float64) error {
@@ -236,13 +269,15 @@ func (s *service) UpdateTitleAndUsage(ctx context.Context, sessionID, title stri
 	})
 }
 
-// Rename updates only the title of a session without touching updated_at or
-// usage fields.
-func (s *service) Rename(ctx context.Context, id string, title string) error {
-	return s.q.RenameSession(ctx, db.RenameSessionParams{
+// Rename updates the title without writing back a session snapshot.
+func (s *service) Rename(ctx context.Context, id string, title string) (Session, error) {
+	if err := s.q.RenameSession(ctx, db.RenameSessionParams{
 		ID:    id,
 		Title: title,
-	})
+	}); err != nil {
+		return Session{}, err
+	}
+	return s.publishUpdate(ctx, id)
 }
 
 func (s *service) List(ctx context.Context) ([]Session, error) {
@@ -311,13 +346,23 @@ func unmarshalTodos(data string) ([]Todo, error) {
 	return todos, nil
 }
 
-func NewService(q *db.Queries, conn *sql.DB) Service {
+func (s *service) fireLifecycleHook(ctx context.Context, session Session, event string) {
+	if s.hookConfig != nil && session.ParentSessionID == "" {
+		hooks.ForConfig(s.hookConfig).Fire(context.WithoutCancel(ctx), event, session.ID, "", "", hooks.Details{})
+	}
+}
+
+func NewService(q *db.Queries, conn *sql.DB, hookConfig ...*config.ConfigStore) Service {
 	broker := pubsub.NewBroker[Session]()
-	return &service{
+	s := &service{
 		Broker: broker,
 		db:     conn,
 		q:      q,
 	}
+	if len(hookConfig) > 0 {
+		s.hookConfig = hookConfig[0]
+	}
+	return s
 }
 
 // CreateAgentToolSessionID creates a session ID for agent tool sessions using the format "messageID$$toolCallID"

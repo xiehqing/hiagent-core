@@ -15,9 +15,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
+	"github.com/google/uuid"
 	"github.com/xiehqing/hiagent-core/internal/agent/hyper"
 	"github.com/xiehqing/hiagent-core/internal/agent/notify"
 	"github.com/xiehqing/hiagent-core/internal/agent/prompt"
@@ -35,6 +37,7 @@ import (
 	"github.com/xiehqing/hiagent-core/internal/permission"
 	"github.com/xiehqing/hiagent-core/internal/pubsub"
 	"github.com/xiehqing/hiagent-core/internal/session"
+	"github.com/xiehqing/hiagent-core/internal/shell"
 	"github.com/xiehqing/hiagent-core/internal/skills"
 	"golang.org/x/sync/errgroup"
 
@@ -68,6 +71,7 @@ type Coordinator interface {
 	Run(ctx context.Context, sessionID, prompt string, attachments ...message.Attachment) (*fantasy.AgentResult, error)
 	Cancel(sessionID string)
 	CancelAll()
+	StopBackgroundJobs(context.Context)
 	IsSessionBusy(sessionID string) bool
 	IsBusy() bool
 	QueuedPrompts(sessionID string) int
@@ -98,7 +102,13 @@ type coordinator struct {
 	activeSkills []*skills.Skill // Post-filter: active skills only.
 	skillTracker *skills.Tracker
 
-	readyWg errgroup.Group
+	readyWg        errgroup.Group
+	jobContext     context.Context
+	cancelJobs     context.CancelFunc
+	jobWorkspaceID string
+	tasksMu        sync.Mutex
+	tasks          map[string]*subAgentTask
+	tasksWG        sync.WaitGroup
 }
 
 func NewCoordinator(
@@ -136,6 +146,8 @@ func NewCoordinator(
 		allSkills:              allSkills,
 		activeSkills:           activeSkills,
 		skillTracker:           skillTracker,
+		tasks:                  make(map[string]*subAgentTask),
+		jobWorkspaceID:         uuid.NewString(),
 	}
 
 	agentCfg, ok := cfg.Config().Agents[config.AgentCoder]
@@ -155,6 +167,7 @@ func NewCoordinator(
 	}
 	c.currentAgent = agent
 	c.agents[config.AgentCoder] = agent
+	c.jobContext, c.cancelJobs = context.WithCancel(context.WithoutCancel(ctx))
 	return c, nil
 }
 
@@ -203,6 +216,10 @@ func (c *coordinator) Run(ctx context.Context, sessionID string, prompt string, 
 	}
 
 	run := func() (*fantasy.AgentResult, error) {
+		var jobContext context.Context
+		if ctx.Value(backgroundJobReportsKey{}) == true {
+			jobContext = c.jobContext
+		}
 		return c.currentAgent.Run(ctx, SessionAgentCall{
 			SessionID:        sessionID,
 			Prompt:           prompt,
@@ -214,6 +231,7 @@ func (c *coordinator) Run(ctx context.Context, sessionID string, prompt string, 
 			TopK:             topK,
 			FrequencyPenalty: freqPenalty,
 			PresencePenalty:  presPenalty,
+			jobContext:       jobContext,
 		})
 	}
 	beforeLoaded := c.skillTracker.LoadedNames()
@@ -440,6 +458,9 @@ func (c *coordinator) buildAgent(ctx context.Context, prompt *prompt.Prompt, age
 		Messages:             c.messages,
 		Tools:                agentTools,
 		Notify:               c.notify,
+		Config:               c.cfg,
+		JobWorkspaceID:       c.jobWorkspaceID,
+		DataDirectory:        c.cfg.Config().Options.DataDirectory,
 	})
 
 	c.readyWg.Go(func() error {
@@ -457,11 +478,15 @@ func (c *coordinator) buildAgent(ctx context.Context, prompt *prompt.Prompt, age
 func (c *coordinator) buildTools(ctx context.Context, agent config.Agent, isSubAgent bool) ([]fantasy.AgentTool, error) {
 	var allTools []fantasy.AgentTool
 	if slices.Contains(agent.AllowedTools, AgentToolName) {
-		agentTool, err := c.agentTool(ctx)
+		enableTaskControl := slices.Contains(agent.AllowedTools, subAgentControlToolName)
+		agentTool, err := c.agentTool(ctx, enableTaskControl)
 		if err != nil {
 			return nil, err
 		}
 		allTools = append(allTools, agentTool)
+		if enableTaskControl {
+			allTools = append(allTools, c.subAgentControlTool())
+		}
 	}
 
 	if slices.Contains(agent.AllowedTools, tools.AgenticFetchToolName) {
@@ -482,18 +507,13 @@ func (c *coordinator) buildTools(ctx context.Context, agent config.Agent, isSubA
 
 	logFile := filepath.Join(c.cfg.Config().Options.DataDirectory, "logs", "hi_agent.log")
 
-	// Build hook runner if PreToolUse hooks are configured.
-	var hookRunner *hooks.Runner
-	if preToolHooks := c.cfg.Config().Hooks[hooks.EventPreToolUse]; len(preToolHooks) > 0 {
-		hookRunner = hooks.NewRunner(preToolHooks, c.cfg.WorkingDir(), c.cfg.WorkingDir())
-	}
-
 	allTools = append(allTools,
 		tools.NewBashTool(c.permissions, c.cfg.WorkingDir(), c.cfg.Config().Options.Attribution, modelName),
 		tools.NewHiagentInfoTool(c.cfg, c.lspManager, c.allSkills, c.activeSkills, c.skillTracker),
 		tools.NewHiagentLogsTool(logFile),
 		tools.NewJobOutputTool(),
 		tools.NewJobKillTool(),
+		tools.NewJobListTool(),
 		tools.NewDownloadTool(c.permissions, c.cfg.WorkingDir(), nil),
 		tools.NewEditTool(c.lspManager, c.permissions, c.history, c.filetracker, c.cfg.WorkingDir()),
 		tools.NewMultiEditTool(c.lspManager, c.permissions, c.history, c.filetracker, c.cfg.WorkingDir()),
@@ -566,7 +586,7 @@ func (c *coordinator) buildTools(ctx context.Context, agent config.Agent, isSubA
 	// without hook interception to avoid firing the user's hook N times
 	// per delegated turn. The top-level invocation of the sub-agent tool
 	// itself is still wrapped from the coder's side.
-	filteredTools = wrapToolsWithHooks(filteredTools, hookRunner, isSubAgent)
+	filteredTools = wrapToolsWithHooks(filteredTools, hooks.ForConfig(c.cfg), isSubAgent)
 
 	return filteredTools, nil
 }
@@ -921,14 +941,31 @@ func isExactoSupported(modelID string) bool {
 
 func (c *coordinator) Cancel(sessionID string) {
 	c.currentAgent.Cancel(sessionID)
+	c.tasksMu.Lock()
+	defer c.tasksMu.Unlock()
+	for _, task := range c.tasks {
+		if task.parentID == sessionID {
+			task.cancel()
+		}
+	}
 }
 
 func (c *coordinator) CancelAll() {
+	c.tasksMu.Lock()
+	if c.cancelJobs != nil {
+		c.cancelJobs()
+	}
+	c.tasksMu.Unlock()
 	c.currentAgent.CancelAll()
+	c.tasksWG.Wait()
 }
 
 func (c *coordinator) ClearQueue(sessionID string) {
 	c.currentAgent.ClearQueue(sessionID)
+}
+
+func (c *coordinator) StopBackgroundJobs(ctx context.Context) {
+	shell.GetBackgroundShellManager().KillWorkspace(ctx, c.jobWorkspaceID)
 }
 
 func (c *coordinator) IsBusy() bool {
@@ -1025,22 +1062,29 @@ type subAgentParams struct {
 	SessionSetup func(sessionID string)
 }
 
-// runSubAgent runs a sub-agent and handles session management and cost accumulation.
-// It creates a sub-session, runs the agent with the given prompt, and propagates
-// the cost to the parent session.
-func (c *coordinator) runSubAgent(ctx context.Context, params subAgentParams) (fantasy.ToolResponse, error) {
-	// Create sub-session
+func (c *coordinator) createSubAgentSession(ctx context.Context, params subAgentParams) (session.Session, error) {
 	agentToolSessionID := c.sessions.CreateAgentToolSessionID(params.AgentMessageID, params.ToolCallID)
 	session, err := c.sessions.CreateTaskSession(ctx, agentToolSessionID, params.SessionID, params.SessionTitle)
 	if err != nil {
-		return fantasy.ToolResponse{}, fmt.Errorf("create session: %w", err)
+		return session, fmt.Errorf("create session: %w", err)
 	}
 
 	// Call session setup function if provided
 	if params.SessionSetup != nil {
 		params.SessionSetup(session.ID)
 	}
+	return session, nil
+}
 
+func (c *coordinator) runSubAgent(ctx context.Context, params subAgentParams) (fantasy.ToolResponse, error) {
+	session, err := c.createSubAgentSession(ctx, params)
+	if err != nil {
+		return fantasy.ToolResponse{}, err
+	}
+	return c.runSubAgentSession(ctx, params, session.ID, nil)
+}
+
+func (c *coordinator) runSubAgentSession(ctx context.Context, params subAgentParams, sessionID string, task *subAgentTask) (fantasy.ToolResponse, error) {
 	// Get model configuration
 	model := params.Agent.Model()
 	maxTokens := model.CatwalkCfg.DefaultMaxTokens
@@ -1054,8 +1098,8 @@ func (c *coordinator) runSubAgent(ctx context.Context, params subAgentParams) (f
 	}
 
 	// Run the agent
-	result, err := params.Agent.Run(ctx, SessionAgentCall{
-		SessionID:        session.ID,
+	call := SessionAgentCall{
+		SessionID:        sessionID,
 		Prompt:           params.Prompt,
 		MaxOutputTokens:  maxTokens,
 		ProviderOptions:  getProviderOptions(model, providerCfg),
@@ -1065,16 +1109,32 @@ func (c *coordinator) runSubAgent(ctx context.Context, params subAgentParams) (f
 		FrequencyPenalty: model.ModelCfg.FrequencyPenalty,
 		PresencePenalty:  model.ModelCfg.PresencePenalty,
 		NonInteractive:   true,
-	})
+		task:             task,
+	}
+	result, err := params.Agent.Run(ctx, call)
+	for task != nil && err == nil {
+		prompt := task.nextTurn()
+		if prompt == "" {
+			break
+		}
+		call.Prompt = prompt
+		result, err = params.Agent.Run(ctx, call)
+	}
 	if err != nil {
+		if task != nil {
+			return fantasy.ToolResponse{}, err
+		}
 		return fantasy.NewTextErrorResponse("error generating response"), nil
 	}
 
 	// Update parent session cost
-	if err := c.updateParentSessionCost(ctx, session.ID, params.SessionID); err != nil {
+	if err := c.updateParentSessionCost(ctx, sessionID, params.SessionID); err != nil {
 		return fantasy.ToolResponse{}, err
 	}
 
+	if result == nil {
+		return fantasy.NewTextErrorResponse("Subagent returned no response."), nil
+	}
 	return fantasy.NewTextResponse(result.Response.Content.Text()), nil
 }
 
@@ -1085,15 +1145,8 @@ func (c *coordinator) updateParentSessionCost(ctx context.Context, childSessionI
 		return fmt.Errorf("get child session: %w", err)
 	}
 
-	parentSession, err := c.sessions.Get(ctx, parentSessionID)
-	if err != nil {
-		return fmt.Errorf("get parent session: %w", err)
-	}
-
-	parentSession.Cost += childSession.Cost
-
-	if _, err := c.sessions.Save(ctx, parentSession); err != nil {
-		return fmt.Errorf("save parent session: %w", err)
+	if err := c.sessions.AddCost(ctx, parentSessionID, childSession.Cost); err != nil {
+		return fmt.Errorf("record child session cost: %w", err)
 	}
 
 	return nil

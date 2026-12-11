@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/http"
 	"os"
 	"os/exec"
 	"strings"
@@ -452,29 +451,21 @@ func createTransport(ctx context.Context, m config.MCPConfig, resolver config.Va
 		return &mcp.CommandTransport{
 			Command: cmd,
 		}, nil
-	case config.MCPHttp:
+	case config.MCPHttp, config.MCPSSE:
 		if strings.TrimSpace(m.URL) == "" {
-			return nil, fmt.Errorf("mcp http config requires a non-empty 'url' field")
+			return nil, fmt.Errorf("remote mcp config requires a non-empty 'url' field")
 		}
-		client := &http.Client{
-			Transport: &headerRoundTripper{
-				headers: m.ResolvedHeaders(),
-			},
+		client, err := remoteHTTPClient(ctx, m, resolver)
+		if err != nil {
+			return nil, err
+		}
+		if m.Type == config.MCPSSE {
+			return &mcp.SSEClientTransport{
+				Endpoint:   m.URL,
+				HTTPClient: client,
+			}, nil
 		}
 		return &mcp.StreamableClientTransport{
-			Endpoint:   m.URL,
-			HTTPClient: client,
-		}, nil
-	case config.MCPSSE:
-		if strings.TrimSpace(m.URL) == "" {
-			return nil, fmt.Errorf("mcp sse config requires a non-empty 'url' field")
-		}
-		client := &http.Client{
-			Transport: &headerRoundTripper{
-				headers: m.ResolvedHeaders(),
-			},
-		}
-		return &mcp.SSEClientTransport{
 			Endpoint:   m.URL,
 			HTTPClient: client,
 		}, nil
@@ -483,18 +474,10 @@ func createTransport(ctx context.Context, m config.MCPConfig, resolver config.Va
 	}
 }
 
-type headerRoundTripper struct {
-	headers map[string]string
-}
-
-func (rt headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	for k, v := range rt.headers {
-		req.Header.Set(k, v)
-	}
-	return http.DefaultTransport.RoundTrip(req)
-}
-
 func mcpTimeout(m config.MCPConfig) time.Duration {
+	if m.OAuth != nil && m.Timeout == 0 {
+		return 2 * time.Minute
+	}
 	return time.Duration(cmp.Or(m.Timeout, 15)) * time.Second
 }
 

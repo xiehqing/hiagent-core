@@ -40,13 +40,15 @@ func NewJobOutputTool() fantasy.AgentTool {
 			}
 
 			bgManager := shell.GetBackgroundShellManager()
-			bgShell, ok := bgManager.Get(params.ShellID)
+			bgShell, ok := bgManager.GetForSession(jobSession(ctx), params.ShellID)
 			if !ok {
 				return fantasy.NewTextErrorResponse(fmt.Sprintf("background shell not found: %s", params.ShellID)), nil
 			}
 
 			if params.Wait {
-				bgShell.WaitContext(ctx)
+				if !bgShell.WaitContext(ctx) {
+					return fantasy.ToolResponse{}, ctx.Err()
+				}
 			}
 
 			stdout, stderr, done, err := bgShell.GetOutput()
@@ -61,6 +63,7 @@ func NewJobOutputTool() fantasy.AgentTool {
 
 			status := "running"
 			if done {
+				bgShell.MarkReported()
 				status = "completed"
 				if err != nil {
 					exitCode := shell.ExitCode(err)
@@ -70,7 +73,7 @@ func NewJobOutputTool() fantasy.AgentTool {
 				}
 			}
 
-			output := strings.Join(outputParts, "\n")
+			output := truncateOutput(strings.Join(outputParts, "\n"))
 
 			metadata := JobOutputResponseMetadata{
 				ShellID:          params.ShellID,

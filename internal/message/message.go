@@ -26,18 +26,24 @@ type Service interface {
 	Update(ctx context.Context, message Message) error
 	Get(ctx context.Context, id string) (Message, error)
 	List(ctx context.Context, sessionID string) ([]Message, error)
+	ListFrom(ctx context.Context, sessionID, anchorID string) ([]Message, error)
 	ListUserMessages(ctx context.Context, sessionID string) ([]Message, error)
 	ListAllUserMessages(ctx context.Context) ([]Message, error)
 	Delete(ctx context.Context, id string) error
 	DeleteSessionMessages(ctx context.Context, sessionID string) error
 }
 
-type service struct {
-	*pubsub.Broker[Message]
-	q db.Querier
+type messageQuerier interface {
+	db.Querier
+	ListMessagesFrom(context.Context, string, string) ([]db.Message, error)
 }
 
-func NewService(q db.Querier) Service {
+type service struct {
+	*pubsub.Broker[Message]
+	q messageQuerier
+}
+
+func NewService(q messageQuerier) Service {
 	return &service{
 		Broker: pubsub.NewBroker[Message](),
 		q:      q,
@@ -145,7 +151,14 @@ func (s *service) Get(ctx context.Context, id string) (Message, error) {
 }
 
 func (s *service) List(ctx context.Context, sessionID string) ([]Message, error) {
-	dbMessages, err := s.q.ListMessagesBySession(ctx, sessionID)
+	return s.ListFrom(ctx, sessionID, "")
+}
+
+func (s *service) ListFrom(ctx context.Context, sessionID, anchorID string) ([]Message, error) {
+	return s.decodeMessages(s.q.ListMessagesFrom(ctx, sessionID, anchorID))
+}
+
+func (s *service) decodeMessages(dbMessages []db.Message, err error) ([]Message, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -160,33 +173,11 @@ func (s *service) List(ctx context.Context, sessionID string) ([]Message, error)
 }
 
 func (s *service) ListUserMessages(ctx context.Context, sessionID string) ([]Message, error) {
-	dbMessages, err := s.q.ListUserMessagesBySession(ctx, sessionID)
-	if err != nil {
-		return nil, err
-	}
-	messages := make([]Message, len(dbMessages))
-	for i, dbMessage := range dbMessages {
-		messages[i], err = s.fromDBItem(dbMessage)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return messages, nil
+	return s.decodeMessages(s.q.ListUserMessagesBySession(ctx, sessionID))
 }
 
 func (s *service) ListAllUserMessages(ctx context.Context) ([]Message, error) {
-	dbMessages, err := s.q.ListAllUserMessages(ctx)
-	if err != nil {
-		return nil, err
-	}
-	messages := make([]Message, len(dbMessages))
-	for i, dbMessage := range dbMessages {
-		messages[i], err = s.fromDBItem(dbMessage)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return messages, nil
+	return s.decodeMessages(s.q.ListAllUserMessages(ctx))
 }
 
 func (s *service) fromDBItem(item db.Message) (Message, error) {

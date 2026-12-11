@@ -85,14 +85,14 @@ func (b *Backend) ListSessionHistory(ctx context.Context, workspaceID, sessionID
 	return ws.History.ListBySession(ctx, sessionID)
 }
 
-// SaveSession updates a session in the given workspace.
-func (b *Backend) SaveSession(ctx context.Context, workspaceID string, sess session.Session) (session.Session, error) {
+// RenameSession updates a session title in the given workspace.
+func (b *Backend) RenameSession(ctx context.Context, workspaceID, sessionID, title string) (session.Session, error) {
 	ws, err := b.GetWorkspace(workspaceID)
 	if err != nil {
 		return session.Session{}, err
 	}
 
-	return ws.Sessions.Save(ctx, sess)
+	return ws.Sessions.Rename(ctx, sessionID, title)
 }
 
 // DeleteSession deletes a session from the given workspace.

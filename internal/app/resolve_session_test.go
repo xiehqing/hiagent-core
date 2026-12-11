@@ -74,8 +74,20 @@ func (m *mockSessionService) UpdateTitleAndUsage(context.Context, string, string
 	return nil
 }
 
-func (m *mockSessionService) Rename(context.Context, string, string) error {
+func (m *mockSessionService) RecordUsage(_ context.Context, s session.Session, _ float64, _ string) (session.Session, error) {
+	return s, nil
+}
+
+func (m *mockSessionService) AddCost(context.Context, string, float64) error {
 	return nil
+}
+
+func (m *mockSessionService) SetTodos(context.Context, string, []session.Todo) error {
+	return nil
+}
+
+func (m *mockSessionService) Rename(context.Context, string, string) (session.Session, error) {
+	return session.Session{}, nil
 }
 
 func (m *mockSessionService) Delete(context.Context, string) error {

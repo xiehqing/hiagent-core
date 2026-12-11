@@ -332,3 +332,27 @@ func TestBackgroundShell_WaitContext_Canceled(t *testing.T) {
 
 	require.False(t, bgShell.WaitContext(ctx))
 }
+
+func TestBackgroundJobsAreScopedAndReportedOnce(t *testing.T) {
+	manager := newBackgroundShellManager()
+	ctx := t.Context()
+	dir := t.TempDir()
+	owner := JobScope{WorkspaceID: "workspace", SessionID: "session"}
+	other := JobScope{WorkspaceID: "other", SessionID: owner.SessionID}
+	job, err := manager.StartForSession(ctx, owner, dir, nil, "echo scoped", "owned task")
+	require.NoError(t, err)
+	otherJob, err := manager.StartForSession(ctx, other, dir, nil, "echo separate", "other task")
+	require.NoError(t, err)
+	t.Cleanup(func() { manager.KillAll(context.Background()) })
+
+	_, found := manager.GetForSession(other, job.ID)
+	require.False(t, found)
+	require.Equal(t, []*BackgroundShell{job}, manager.ListForSession(owner))
+	job.Wait()
+	require.True(t, job.ClaimCompletion())
+	require.False(t, job.ClaimCompletion())
+
+	manager.KillWorkspace(ctx, owner.WorkspaceID)
+	require.Empty(t, manager.ListForSession(owner))
+	require.Equal(t, []*BackgroundShell{otherJob}, manager.ListForSession(other))
+}

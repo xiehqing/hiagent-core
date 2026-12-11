@@ -311,6 +311,9 @@ func (s *ConfigStore) ReloadFromDisk(ctx context.Context) error {
 	if err := cfg.ValidateHooks(); err != nil {
 		return fmt.Errorf("invalid hook configuration on reload: %w", err)
 	}
+	if err := cfg.validateCompaction(); err != nil {
+		return err
+	}
 
 	// Preserve runtime overrides
 	overrides := s.overrides
@@ -807,12 +810,17 @@ func (c *Config) ValidateHooks() error {
 // form. Matching is case-insensitive and accepts snake_case variants
 // (e.g. "pre_tool_use" 鈫?"PreToolUse").
 func normalizeHookEvent(name string) string {
-	switch strings.ToLower(strings.ReplaceAll(name, "_", "")) {
-	case "pretooluse":
-		return "PreToolUse"
-	default:
-		return name
+	key := strings.ToLower(strings.ReplaceAll(name, "_", ""))
+	for _, event := range []string{
+		"PreToolUse", "PostToolUse", "PostToolUseFailure",
+		"SessionStart", "SessionEnd", "TurnStart", "TurnEnd",
+		"PermissionRequest", "PermissionDecision", "PreCompact", "PostCompact",
+	} {
+		if strings.ToLower(event) == key {
+			return event
+		}
 	}
+	return name
 }
 
 // UpdatePreferredModel updates the preferred model for the given type and

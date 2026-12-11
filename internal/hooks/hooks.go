@@ -3,16 +3,39 @@
 package hooks
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"strings"
 
 	"github.com/tidwall/sjson"
 )
 
+func Outcome(err error) Details {
+	if err == nil {
+		return Details{Status: "succeeded"}
+	}
+	status := "failed"
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		status = "canceled"
+	}
+	return Details{Status: status, Error: err.Error()}
+}
+
 // Hook event name constants.
 const (
-	EventPreToolUse = "PreToolUse"
+	EventPreToolUse         = "PreToolUse"
+	EventPostToolUse        = "PostToolUse"
+	EventPostToolUseFailure = "PostToolUseFailure"
+	EventSessionStart       = "SessionStart"
+	EventSessionEnd         = "SessionEnd"
+	EventTurnStart          = "TurnStart"
+	EventTurnEnd            = "TurnEnd"
+	EventPermissionRequest  = "PermissionRequest"
+	EventPermissionDecision = "PermissionDecision"
+	EventPreCompact         = "PreCompact"
+	EventPostCompact        = "PostCompact"
 )
 
 // HaltExitCode is the exit code that halts the whole turn. 2 blocks the

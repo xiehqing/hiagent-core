@@ -25,10 +25,23 @@ type Payload struct {
 	CWD       string          `json:"cwd"`
 	ToolName  string          `json:"tool_name"`
 	ToolInput json.RawMessage `json:"tool_input"`
+	Details   *Details        `json:"details,omitempty"`
+}
+
+type Details struct {
+	ToolCallID string `json:"tool_call_id,omitempty"`
+	Status     string `json:"status,omitempty"`
+	Output     string `json:"output,omitempty"`
+	Error      string `json:"error,omitempty"`
+	Action     string `json:"action,omitempty"`
 }
 
 // BuildPayload constructs the JSON stdin payload for a hook command.
 func BuildPayload(eventName, sessionID, cwd, toolName, toolInputJSON string) []byte {
+	return buildPayload(eventName, sessionID, cwd, toolName, toolInputJSON, nil)
+}
+
+func buildPayload(eventName, sessionID, cwd, toolName, toolInputJSON string, details *Details) []byte {
 	toolInput := json.RawMessage(toolInputJSON)
 	if !json.Valid(toolInput) {
 		toolInput = json.RawMessage("{}")
@@ -39,6 +52,7 @@ func BuildPayload(eventName, sessionID, cwd, toolName, toolInputJSON string) []b
 		CWD:       cwd,
 		ToolName:  toolName,
 		ToolInput: toolInput,
+		Details:   details,
 	}
 	data, err := json.Marshal(p)
 	if err != nil {

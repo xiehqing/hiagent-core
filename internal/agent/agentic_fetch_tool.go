@@ -182,11 +182,14 @@ func (c *coordinator) agenticFetchTool(_ context.Context, client *http.Client) (
 				SmallModel:           small,
 				SystemPromptPrefix:   smallProviderCfg.SystemPromptPrefix,
 				SystemPrompt:         systemPrompt,
+				IsSubAgent:           true,
 				DisableAutoSummarize: c.cfg.Config().Options.DisableAutoSummarize,
 				IsYolo:               c.permissions.SkipRequests(),
 				Sessions:             c.sessions,
 				Messages:             c.messages,
 				Tools:                fetchTools,
+				DataDirectory:        c.cfg.Config().Options.DataDirectory,
+				Config:               c.cfg,
 			})
 
 			return c.runSubAgent(ctx, subAgentParams{

@@ -38,7 +38,6 @@ import (
 	"github.com/xiehqing/hiagent-core/internal/provider"
 	"github.com/xiehqing/hiagent-core/internal/pubsub"
 	"github.com/xiehqing/hiagent-core/internal/session"
-	"github.com/xiehqing/hiagent-core/internal/shell"
 	"github.com/xiehqing/hiagent-core/internal/skills"
 	"github.com/xiehqing/hiagent-core/internal/ui/anim"
 	"github.com/xiehqing/hiagent-core/internal/ui/styles"
@@ -101,7 +100,7 @@ func NewWithOptions(ctx context.Context, conn *sql.DB, store *config.ConfigStore
 	}
 	options.Tools = append([]fantasy.AgentTool(nil), options.Tools...)
 	q := db.New(conn)
-	sessions := session.NewService(q, conn)
+	sessions := session.NewService(q, conn, store)
 	messages := message.NewService(q)
 	files := history.NewService(q, conn)
 	providers := provider.NewService(q)
@@ -553,8 +552,7 @@ func (app *App) InitCoderAgentWithSystemPrompt(ctx context.Context, additionalSy
 	if coderAgentCfg.ID == "" {
 		return fmt.Errorf("coder agent configuration is missing")
 	}
-	var err error
-	app.AgentCoordinator, err = agent.NewCoordinator(
+	coordinator, err := agent.NewCoordinator(
 		ctx,
 		app.config,
 		additionalSystemPrompt,
@@ -571,6 +569,13 @@ func (app *App) InitCoderAgentWithSystemPrompt(ctx context.Context, additionalSy
 		slog.Error("Failed to create coder agent", "err", err)
 		return err
 	}
+	if app.AgentCoordinator != nil {
+		app.AgentCoordinator.CancelAll()
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		app.AgentCoordinator.StopBackgroundJobs(cleanupCtx)
+		cancel()
+	}
+	app.AgentCoordinator = coordinator
 	return nil
 }
 
@@ -632,7 +637,9 @@ func (app *App) Shutdown() {
 
 	// Kill all background shells.
 	wg.Go(func() {
-		shell.GetBackgroundShellManager().KillAll(shutdownCtx)
+		if app.AgentCoordinator != nil {
+			app.AgentCoordinator.StopBackgroundJobs(shutdownCtx)
+		}
 	})
 
 	// Shutdown all LSP clients.

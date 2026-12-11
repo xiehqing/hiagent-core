@@ -52,3 +52,4 @@ completions/hiagent.*sh
 .prettierignore
 .task
 
+docs

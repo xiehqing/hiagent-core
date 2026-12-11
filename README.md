@@ -154,6 +154,18 @@ Generate the config JSON schema:
 hiagent schema
 ```
 
+## Remote MCP and background execution
+
+Set `"oauth": {}` on an individual HTTP or SSE MCP server in `hiagent.json` to enable browser sign-in with dynamic client registration. For a pre-registered client, configure `oauth.client_id`, an optional `oauth.client_secret`, and `oauth.callback_port` if the provider requires a fixed callback at `http://127.0.0.1:<port>/callback`. OAuth tokens are held in memory for the connection. MCP text output above 32 KiB becomes a preview and a path under `mcp-output`. The same safeguard applies at 256 KiB to other tool text, with full output saved under `tool-output` in the data directory.
+
+Use `job_list`, `job_output`, and `job_kill` to manage background Shell jobs in the current session. Run `agent` with `background: true` to get a task ID for `agent_task`. The control tool supports `status`, `message`, `model`, and `cancel`. Model changes apply at the next step and use the subagent's configured provider. Interactive sessions receive completion notices for background jobs and subagents.
+
+Configure lifecycle commands in `hooks` for tool success or failure, top-level session creation and deletion, turns, permissions, and context compaction. Only `PreToolUse` can affect a tool call. [Hook event names and payloads](internal/skills/builtin/hiagent-hooks/SKILL.md).
+
+## Long-session compaction
+
+Compaction summarizes earlier messages and preserves complete recent turns verbatim. The default tail budget is roughly 15% of the model's context window. Under `options` in `hiagent.json`, set `auto_summarize_threshold` to a context usage percentage from 1 to 99, or omit it to use the existing automatic thresholds. Set `compaction.tail_tokens` to override the tail budget. A value of zero summarizes the entire active context.
+
 ## Using the Go SDK
 
 The SDK lives in [pkg/appsdk](/C:/zorktech/projects/backen/hiagentgo/pkg/appsdk).

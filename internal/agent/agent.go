@@ -41,6 +41,7 @@ import (
 	"github.com/xiehqing/hiagent-core/internal/agent/tools/mcp"
 	"github.com/xiehqing/hiagent-core/internal/config"
 	"github.com/xiehqing/hiagent-core/internal/csync"
+	"github.com/xiehqing/hiagent-core/internal/hooks"
 	"github.com/xiehqing/hiagent-core/internal/message"
 	"github.com/xiehqing/hiagent-core/internal/pubsub"
 	"github.com/xiehqing/hiagent-core/internal/session"
@@ -54,7 +55,6 @@ const (
 	// Constants for auto-summarization thresholds
 	largeContextWindowThreshold = 200_000
 	largeContextWindowBuffer    = 20_000
-	smallContextWindowRatio     = 0.2
 )
 
 var userAgent = fmt.Sprintf("Charm-HiAgent/%s (https://charm.land/hiagent)", version.Version)
@@ -83,6 +83,8 @@ type SessionAgentCall struct {
 	FrequencyPenalty *float64
 	PresencePenalty  *float64
 	NonInteractive   bool
+	jobContext       context.Context
+	task             *subAgentTask
 }
 
 type SessionAgent interface {
@@ -124,6 +126,9 @@ type sessionAgent struct {
 	disableAutoSummarize bool
 	isYolo               bool
 	notify               pubsub.Publisher[notify.Notification]
+	cfg                  *config.ConfigStore
+	jobWorkspaceID       string
+	dataDir              string
 
 	messageQueue   *csync.Map[string, []SessionAgentCall]
 	activeRequests *csync.Map[string, *activeCancel]
@@ -143,6 +148,9 @@ type SessionAgentOptions struct {
 	Messages             message.Service
 	Tools                []fantasy.AgentTool
 	Notify               pubsub.Publisher[notify.Notification]
+	Config               *config.ConfigStore
+	JobWorkspaceID       string
+	DataDirectory        string
 }
 
 func NewSessionAgent(
@@ -160,6 +168,9 @@ func NewSessionAgent(
 		tools:                csync.NewSliceFrom(opts.Tools),
 		isYolo:               opts.IsYolo,
 		notify:               opts.Notify,
+		cfg:                  opts.Config,
+		jobWorkspaceID:       opts.JobWorkspaceID,
+		dataDir:              opts.DataDirectory,
 		messageQueue:         csync.NewMap[string, []SessionAgentCall](),
 		activeRequests:       csync.NewMap[string, *activeCancel](),
 		dispatchMu:           csync.NewMap[string, *sync.Mutex](),
@@ -186,6 +197,9 @@ func (a *sessionAgent) beginRun(ctx context.Context, call SessionAgentCall) (con
 	mu := a.sessionMu(call.SessionID)
 	mu.Lock()
 	defer mu.Unlock()
+	if ctx.Err() != nil {
+		return nil, nil, false
+	}
 
 	if a.IsSessionBusy(call.SessionID) {
 		existing, _ := a.messageQueue.Get(call.SessionID)
@@ -200,7 +214,7 @@ func (a *sessionAgent) beginRun(ctx context.Context, call SessionAgentCall) (con
 	return genCtx, active, true
 }
 
-func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy.AgentResult, error) {
+func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (_ *fantasy.AgentResult, runErr error) {
 	if call.Prompt == "" && !message.ContainsTextAttachment(call.Attachments) {
 		return nil, ErrEmptyPrompt
 	}
@@ -210,13 +224,19 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 
 	genCtx, active, started := a.beginRun(ctx, call)
 	if !started {
-		return nil, nil
+		return nil, ctx.Err()
 	}
 	defer active.cancel()
 	defer a.activeRequests.CompareAndDelete(call.SessionID, active)
+	events := a.hookEvents()
+	events.Fire(genCtx, hooks.EventTurnStart, call.SessionID, "", "", hooks.Details{})
+	finishTurn := sync.OnceFunc(func() {
+		events.Fire(context.WithoutCancel(genCtx), hooks.EventTurnEnd, call.SessionID, "", "", hooks.Outcome(runErr))
+	})
+	defer finishTurn()
 
 	// Copy mutable fields under lock to avoid races with SetTools/SetModels.
-	agentTools := a.tools.Copy()
+	agentTools := a.toolsWithCache()
 	largeModel := a.largeModel.Get()
 	systemPrompt := a.systemPrompt.Get()
 	promptPrefix := a.systemPromptPrefix.Get()
@@ -236,11 +256,6 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 		systemPrompt += "\n\n<mcp-instructions>\n" + s + "\n</mcp-instructions>"
 	}
 
-	if len(agentTools) > 0 {
-		// Add Anthropic caching to the last tool.
-		agentTools[len(agentTools)-1].SetProviderOptions(a.getCacheControlOptions())
-	}
-
 	agent := fantasy.NewAgent(
 		largeModel.Model,
 		fantasy.WithSystemPrompt(systemPrompt),
@@ -253,6 +268,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 	if err != nil {
 		return nil, fmt.Errorf("failed to get session: %w", err)
 	}
+	genCtx = a.backgroundJobContext(genCtx, call, currentSession)
 
 	msgs, err := a.getSessionMessages(ctx, currentSession)
 	if err != nil {
@@ -282,6 +298,14 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 
 	var currentAssistant *message.Message
 	var shouldSummarize bool
+	compactionOptions := a.compactionOptions()
+	stepModel := largeModel
+	stepPrefix := promptPrefix
+	type insertedMessages struct {
+		index    int
+		messages []fantasy.Message
+	}
+	var followups []insertedMessages
 	sanitizedToolCalls := make(map[string]bool)
 	// Don't send MaxOutputTokens if 0 鈥?some providers (e.g. LM Studio) reject it
 	var maxOutputTokens *int64
@@ -300,27 +324,49 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 		TopK:             call.TopK,
 		FrequencyPenalty: call.FrequencyPenalty,
 		PrepareStep: func(callContext context.Context, options fantasy.PrepareStepFunctionOptions) (_ context.Context, prepared fantasy.PrepareStepResult, err error) {
-			prepared.Messages = options.Messages
+			// Fantasy rebuilds this slice for each step. Restore messages
+			// received during the turn at their original boundaries.
+			prepared.Messages = slices.Clone(options.Messages)
+			for i := len(followups) - 1; i >= 0; i-- {
+				group := followups[i]
+				prepared.Messages = slices.Insert(prepared.Messages, group.index, group.messages...)
+			}
 			for i := range prepared.Messages {
 				prepared.Messages[i].ProviderOptions = nil
 			}
 
 			// Use latest tools (updated by SetTools when MCP tools change).
-			prepared.Tools = a.tools.Copy()
+			prepared.Tools = a.toolsWithCache()
 
 			mu := a.sessionMu(call.SessionID)
 			mu.Lock()
 			queuedCalls, _ := a.messageQueue.Take(call.SessionID)
 			mu.Unlock()
+			if call.task != nil {
+				model, instructions := call.task.prepareStep()
+				if model != nil {
+					stepModel = model.Model
+					stepPrefix = model.providerConfig.SystemPromptPrefix
+					prepared.Model = taskStepModel{LanguageModel: stepModel.Model, config: model}
+				}
+				for _, instruction := range instructions {
+					queuedCalls = append(queuedCalls, SessionAgentCall{SessionID: call.SessionID, Prompt: instruction})
+				}
+			}
+			var newMessages []fantasy.Message
 			for _, queued := range queuedCalls {
 				userMessage, createErr := a.createUserMessage(callContext, queued)
 				if createErr != nil {
 					return callContext, prepared, createErr
 				}
-				prepared.Messages = append(prepared.Messages, userMessage.ToAIMessage()...)
+				newMessages = append(newMessages, userMessage.ToAIMessage()...)
+			}
+			if len(newMessages) > 0 {
+				followups = append(followups, insertedMessages{index: len(options.Messages), messages: newMessages})
+				prepared.Messages = append(prepared.Messages, newMessages...)
 			}
 
-			prepared.Messages = a.workaroundProviderMediaLimitations(prepared.Messages, largeModel)
+			prepared.Messages = a.workaroundProviderMediaLimitations(prepared.Messages, stepModel)
 
 			lastSystemRoleInx := 0
 			systemMessageUpdated := false
@@ -338,23 +384,23 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 				}
 			}
 
-			if promptPrefix != "" {
-				prepared.Messages = append([]fantasy.Message{fantasy.NewSystemMessage(promptPrefix)}, prepared.Messages...)
+			if stepPrefix != "" {
+				prepared.Messages = append([]fantasy.Message{fantasy.NewSystemMessage(stepPrefix)}, prepared.Messages...)
 			}
 
 			var assistantMsg message.Message
 			assistantMsg, err = a.messages.Create(callContext, call.SessionID, message.CreateMessageParams{
 				Role:     message.Assistant,
 				Parts:    []message.ContentPart{},
-				Model:    largeModel.ModelCfg.Model,
-				Provider: largeModel.ModelCfg.Provider,
+				Model:    stepModel.ModelCfg.Model,
+				Provider: stepModel.ModelCfg.Provider,
 			})
 			if err != nil {
 				return callContext, prepared, err
 			}
 			callContext = context.WithValue(callContext, tools.MessageIDContextKey, assistantMsg.ID)
-			callContext = context.WithValue(callContext, tools.SupportsImagesContextKey, largeModel.CatwalkCfg.SupportsImages)
-			callContext = context.WithValue(callContext, tools.ModelNameContextKey, largeModel.CatwalkCfg.Name)
+			callContext = context.WithValue(callContext, tools.SupportsImagesContextKey, stepModel.CatwalkCfg.SupportsImages)
+			callContext = context.WithValue(callContext, tools.ModelNameContextKey, stepModel.CatwalkCfg.Name)
 			currentAssistant = &assistantMsg
 			return callContext, prepared, err
 		},
@@ -475,8 +521,8 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 			if getSessionErr != nil {
 				return getSessionErr
 			}
-			a.updateSessionUsage(largeModel, &updatedSession, stepResult.Usage, a.openrouterCost(stepResult.ProviderMetadata))
-			_, sessionErr := a.sessions.Save(ctx, updatedSession)
+			cost := a.updateSessionUsage(stepModel, &updatedSession, stepResult.Usage, a.openrouterCost(stepResult.ProviderMetadata))
+			updatedSession, sessionErr := a.sessions.RecordUsage(ctx, updatedSession, cost, "")
 			if sessionErr != nil {
 				return sessionErr
 			}
@@ -485,25 +531,9 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 		},
 		StopWhen: []fantasy.StopCondition{
 			func(_ []fantasy.StepResult) bool {
-				cw := int64(largeModel.CatwalkCfg.ContextWindow)
-				// If context window is unknown (0), skip auto-summarize
-				// to avoid immediately truncating custom/local models.
-				if cw == 0 {
-					return false
-				}
-				tokens := currentSession.CompletionTokens + currentSession.PromptTokens
-				remaining := cw - tokens
-				var threshold int64
-				if cw > largeContextWindowThreshold {
-					threshold = largeContextWindowBuffer
-				} else {
-					threshold = int64(float64(cw) * smallContextWindowRatio)
-				}
-				if (remaining <= threshold) && !a.disableAutoSummarize {
-					shouldSummarize = true
-					return true
-				}
-				return false
+				used := currentSession.CompletionTokens + currentSession.PromptTokens
+				shouldSummarize = shouldCompact(int64(stepModel.CatwalkCfg.ContextWindow), used, compactionOptions)
+				return shouldSummarize
 			},
 			func(steps []fantasy.StepResult) bool {
 				return hasRepeatedToolCalls(steps, loopDetectionWindowSize, loopDetectionMaxRepeats)
@@ -514,7 +544,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 	a.eventPromptResponded(call.SessionID, time.Since(startTime).Truncate(time.Second))
 
 	if err != nil {
-		isHyper := largeModel.ModelCfg.Provider == hyper.Name
+		isHyper := stepModel.ModelCfg.Provider == hyper.Name
 		isCancelErr := errors.Is(err, context.Canceled)
 		if currentAssistant == nil {
 			return result, err
@@ -522,8 +552,9 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 		// Ensure we finish thinking on error to close the reasoning state.
 		currentAssistant.FinishThinking()
 		toolCalls := currentAssistant.ToolCalls()
-		// INFO: we use the parent context here because the genCtx has been cancelled.
-		msgs, createErr := a.messages.List(ctx, currentAssistant.SessionID)
+		recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		msgs, createErr := a.getSessionMessages(recoveryCtx, currentSession)
 		if createErr != nil {
 			return nil, createErr
 		}
@@ -532,7 +563,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 				tc.Finished = true
 				tc.Input = "{}"
 				currentAssistant.AddToolCall(tc)
-				updateErr := a.messages.Update(ctx, *currentAssistant)
+				updateErr := a.messages.Update(recoveryCtx, *currentAssistant)
 				if updateErr != nil {
 					return nil, updateErr
 				}
@@ -565,7 +596,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 				Content:    content,
 				IsError:    true,
 			}
-			_, createErr = a.messages.Create(ctx, currentAssistant.SessionID, message.CreateMessageParams{
+			_, createErr = a.messages.Create(recoveryCtx, currentAssistant.SessionID, message.CreateMessageParams{
 				Role: message.Tool,
 				Parts: []message.ContentPart{
 					toolResult,
@@ -588,7 +619,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 					SessionID:    call.SessionID,
 					SessionTitle: currentSession.Title,
 					Type:         notify.TypeReAuthenticate,
-					ProviderID:   largeModel.ModelCfg.Provider,
+					ProviderID:   stepModel.ModelCfg.Provider,
 				})
 			}
 		} else if isHyper && errors.As(err, &providerErr) && providerErr.StatusCode == http.StatusPaymentRequired {
@@ -612,9 +643,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 		} else {
 			currentAssistant.AddFinish(message.FinishReasonError, defaultTitle, err.Error())
 		}
-		// Note: we use the parent context here because the genCtx has been
-		// cancelled.
-		updateErr := a.messages.Update(ctx, *currentAssistant)
+		updateErr := a.messages.Update(recoveryCtx, *currentAssistant)
 		if updateErr != nil {
 			return nil, updateErr
 		}
@@ -632,9 +661,11 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 	}
 
 	if shouldSummarize {
-		a.activeRequests.CompareAndDelete(call.SessionID, active)
-		if summarizeErr := a.Summarize(genCtx, call.SessionID, call.ProviderOptions); summarizeErr != nil {
+		if summarizeErr := a.summarize(ctx, genCtx, call.SessionID, call.ProviderOptions); summarizeErr != nil {
 			return nil, summarizeErr
+		}
+		if err := genCtx.Err(); err != nil {
+			return result, err
 		}
 		// If the agent wasn't done...
 		if len(currentAssistant.ToolCalls()) > 0 {
@@ -647,6 +678,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 		}
 	}
 
+	finishTurn()
 	// Release active request before processing queued messages.
 	mu := a.sessionMu(call.SessionID)
 	mu.Lock()
@@ -677,7 +709,10 @@ func (a *sessionAgent) Summarize(ctx context.Context, sessionID string, opts fan
 	mu.Unlock()
 	defer a.activeRequests.CompareAndDelete(sessionID, active)
 	defer active.cancel()
+	return a.summarize(ctx, genCtx, sessionID, opts)
+}
 
+func (a *sessionAgent) summarize(ctx, genCtx context.Context, sessionID string, opts fantasy.ProviderOptions) (summaryErr error) {
 	// Copy mutable fields under lock to avoid races with SetModels.
 	largeModel := a.largeModel.Get()
 	systemPromptPrefix := a.systemPromptPrefix.Get()
@@ -694,8 +729,21 @@ func (a *sessionAgent) Summarize(ctx context.Context, sessionID string, opts fan
 		// Nothing to summarize.
 		return nil
 	}
+	events := a.hookEvents()
+	events.Fire(genCtx, hooks.EventPreCompact, sessionID, "", "", hooks.Details{})
+	defer func() {
+		events.Fire(context.WithoutCancel(genCtx), hooks.EventPostCompact, sessionID, "", "",
+			hooks.Outcome(cmp.Or(summaryErr, genCtx.Err())))
+	}()
 
-	aiMsgs, _ := a.preparePrompt(msgs)
+	budget := compactionTailBudget(int64(largeModel.CatwalkCfg.ContextWindow), a.compactionOptions())
+	cut, keptTokens := compactionCut(msgs, budget)
+	var tailID string
+	if cut < len(msgs) {
+		tailID = msgs[cut].ID
+	}
+	aiMsgs, _ := a.preparePrompt(msgs[:cut])
+	aiMsgs = summaryMessages(aiMsgs)
 
 	agent := fantasy.NewAgent(largeModel.Model,
 		fantasy.WithSystemPrompt(string(summaryPrompt)),
@@ -716,7 +764,7 @@ func (a *sessionAgent) Summarize(ctx context.Context, sessionID string, opts fan
 	resp, err := agent.Stream(genCtx, fantasy.AgentStreamCall{
 		Prompt:          summaryPromptText,
 		Messages:        aiMsgs,
-		ProviderOptions: opts,
+		ProviderOptions: summaryProviderOptions(opts),
 		PrepareStep: func(callContext context.Context, options fantasy.PrepareStepFunctionOptions) (_ context.Context, prepared fantasy.PrepareStepResult, err error) {
 			prepared.Messages = options.Messages
 			if systemPromptPrefix != "" {
@@ -744,16 +792,20 @@ func (a *sessionAgent) Summarize(ctx context.Context, sessionID string, opts fan
 		},
 	})
 	if err != nil {
-		isCancelErr := errors.Is(err, context.Canceled)
-		if isCancelErr {
-			// User cancelled summarize we need to remove the summary message.
-			deleteErr := a.messages.Delete(ctx, summaryMessage.ID)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		deleteErr := a.messages.Delete(cleanupCtx, summaryMessage.ID)
+		if errors.Is(err, context.Canceled) {
 			return deleteErr
 		}
-		return err
+		return errors.Join(err, deleteErr)
 	}
 
-	summaryMessage.AddFinish(message.FinishReasonEndTurn, "", "")
+	summaryMessage.Parts = append(summaryMessage.Parts, message.Finish{
+		Reason:           message.FinishReasonEndTurn,
+		Time:             time.Now().Unix(),
+		CompactionTailID: tailID,
+	})
 	err = a.messages.Update(genCtx, summaryMessage)
 	if err != nil {
 		return err
@@ -771,15 +823,21 @@ func (a *sessionAgent) Summarize(ctx context.Context, sessionID string, opts fan
 		}
 	}
 
-	a.updateSessionUsage(largeModel, &currentSession, resp.TotalUsage, openrouterCost)
+	cost := a.updateSessionUsage(largeModel, &currentSession, resp.TotalUsage, openrouterCost)
 
 	// Just in case, get just the last usage info.
 	usage := resp.Response.Usage
-	currentSession.SummaryMessageID = summaryMessage.ID
 	currentSession.CompletionTokens = usage.OutputTokens
-	currentSession.PromptTokens = 0
-	_, err = a.sessions.Save(genCtx, currentSession)
+	currentSession.PromptTokens = keptTokens
+	_, err = a.sessions.RecordUsage(genCtx, currentSession, cost, summaryMessage.ID)
 	return err
+}
+
+func (a *sessionAgent) hookEvents() hooks.Events {
+	if a.cfg == nil || a.isSubAgent {
+		return nil
+	}
+	return hooks.ForConfig(a.cfg)
 }
 
 func (a *sessionAgent) getCacheControlOptions() fantasy.ProviderOptions {
@@ -797,6 +855,27 @@ func (a *sessionAgent) getCacheControlOptions() fantasy.ProviderOptions {
 			CacheControl: anthropic.CacheControl{Type: "ephemeral"},
 		},
 	}
+}
+
+type cachedAgentTool struct {
+	fantasy.AgentTool
+	options fantasy.ProviderOptions
+}
+
+func (t cachedAgentTool) ProviderOptions() fantasy.ProviderOptions {
+	return t.options
+}
+
+func (a *sessionAgent) toolsWithCache() []fantasy.AgentTool {
+	tools := a.tools.Copy()
+	for i, tool := range tools {
+		tools[i] = cappedTool{AgentTool: tool, dataDir: a.dataDir}
+	}
+	if len(tools) > 0 {
+		last := len(tools) - 1
+		tools[last] = cachedAgentTool{AgentTool: tools[last], options: a.getCacheControlOptions()}
+	}
+	return tools
 }
 
 func (a *sessionAgent) createUserMessage(ctx context.Context, call SessionAgentCall) (message.Message, error) {
@@ -851,7 +930,7 @@ If not, please feel free to ignore. Again do not mention this message to the use
 			continue
 		}
 		// Assistant message without content or tool calls (cancelled before it returned anything).
-		if m.Role == message.Assistant && len(m.ToolCalls()) == 0 && m.Content().Text == "" && m.ReasoningContent().String() == "" {
+		if m.Role == message.Assistant && len(m.ToolCalls()) == 0 && m.Content().Text == "" && !m.ReasoningContent().HasContent() {
 			continue
 		}
 		if m.Role == message.Tool {
@@ -950,28 +1029,6 @@ func syntheticToolResultsForOrphanedCalls(m message.Message, knownToolResultIDs 
 	}, true
 }
 
-func (a *sessionAgent) getSessionMessages(ctx context.Context, session session.Session) ([]message.Message, error) {
-	msgs, err := a.messages.List(ctx, session.ID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to list messages: %w", err)
-	}
-
-	if session.SummaryMessageID != "" {
-		summaryMsgIndex := -1
-		for i, msg := range msgs {
-			if msg.ID == session.SummaryMessageID {
-				summaryMsgIndex = i
-				break
-			}
-		}
-		if summaryMsgIndex != -1 {
-			msgs = msgs[summaryMsgIndex:]
-			msgs[0].Role = message.User
-		}
-	}
-	return msgs, nil
-}
-
 // generateTitle generates a session titled based on the initial prompt.
 func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, userPrompt string) {
 	if userPrompt == "" {
@@ -1027,7 +1084,7 @@ func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, user
 			// Welp, the large model didn't work either. Use the default
 			// session name and return.
 			slog.Error("Error generating title with large model", "err", err)
-			saveErr := a.sessions.Rename(ctx, sessionID, DefaultSessionName)
+			_, saveErr := a.sessions.Rename(ctx, sessionID, DefaultSessionName)
 			if saveErr != nil {
 				slog.Error("Failed to save session title", "error", saveErr)
 			}
@@ -1039,7 +1096,7 @@ func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, user
 		// Actually, we didn't get a response so we can't. Use the default
 		// session name and return.
 		slog.Error("Response is nil; can't generate title")
-		saveErr := a.sessions.Rename(ctx, sessionID, DefaultSessionName)
+		_, saveErr := a.sessions.Rename(ctx, sessionID, DefaultSessionName)
 		if saveErr != nil {
 			slog.Error("Failed to save session title", "error", saveErr)
 		}
@@ -1106,7 +1163,7 @@ func (a *sessionAgent) openrouterCost(metadata fantasy.ProviderMetadata) *float6
 	return &opts.Usage.Cost
 }
 
-func (a *sessionAgent) updateSessionUsage(model Model, session *session.Session, usage fantasy.Usage, overrideCost *float64) {
+func (a *sessionAgent) updateSessionUsage(model Model, session *session.Session, usage fantasy.Usage, overrideCost *float64) float64 {
 	modelConfig := model.CatwalkCfg
 	cost := modelConfig.CostPer1MInCached/1e6*float64(usage.CacheCreationTokens) +
 		modelConfig.CostPer1MOutCached/1e6*float64(usage.CacheReadTokens) +
@@ -1115,14 +1172,12 @@ func (a *sessionAgent) updateSessionUsage(model Model, session *session.Session,
 
 	a.eventTokensUsed(session.ID, model, usage, cost)
 
-	if overrideCost != nil {
-		session.Cost += *overrideCost
-	} else {
-		session.Cost += cost
-	}
-
 	session.CompletionTokens = usage.OutputTokens
 	session.PromptTokens = usage.InputTokens + usage.CacheReadTokens
+	if overrideCost != nil {
+		return *overrideCost
+	}
+	return cost
 }
 
 func (a *sessionAgent) Cancel(sessionID string) {
@@ -1336,10 +1391,14 @@ func (a *sessionAgent) workaroundProviderMediaLimitations(messages []fantasy.Mes
 					Filename:  fmt.Sprintf("tool-result-%s", toolResult.ToolCallID),
 				})
 
+				text := "[Image/media content loaded - see attached file]"
+				if media.Text != "" {
+					text = media.Text + "\n\n" + text
+				}
 				textParts = append(textParts, fantasy.ToolResultPart{
 					ToolCallID: toolResult.ToolCallID,
 					Output: fantasy.ToolResultOutputContentText{
-						Text: "[Image/media content loaded - see attached file]",
+						Text: text,
 					},
 					ProviderOptions: toolResult.ProviderOptions,
 				})

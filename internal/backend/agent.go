@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 
+	"github.com/xiehqing/hiagent-core/internal/agent"
 	"github.com/xiehqing/hiagent-core/internal/config"
 	"github.com/xiehqing/hiagent-core/internal/proto"
 )
@@ -19,6 +20,9 @@ func (b *Backend) SendMessage(ctx context.Context, workspaceID string, msg proto
 		return ErrAgentNotInitialized
 	}
 
+	if msg.ReportBackgroundJobs {
+		ctx = agent.WithBackgroundJobReports(ctx)
+	}
 	_, err = ws.AgentCoordinator.Run(ctx, msg.SessionID, msg.Prompt)
 	return err
 }

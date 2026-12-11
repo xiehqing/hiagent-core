@@ -16,6 +16,13 @@ import (
 // pre-approved by a PreToolUse hook. The value is the tool call ID so an
 // approval can't be reused across calls that happen to share a context.
 type hookApprovalKey struct{}
+type requestObserverKey struct{}
+
+type RequestObserver func(context.Context, CreatePermissionRequest, string)
+
+func WithRequestObserver(ctx context.Context, observer RequestObserver) context.Context {
+	return context.WithValue(ctx, requestObserverKey{}, observer)
+}
 
 // WithHookApproval returns a context that marks the given tool call ID as
 // pre-approved by a hook. When the permission service sees a matching
@@ -148,7 +155,21 @@ func (s *permissionService) Deny(permission PermissionRequest) {
 	s.activeRequestMu.Unlock()
 }
 
-func (s *permissionService) Request(ctx context.Context, opts CreatePermissionRequest) (bool, error) {
+func (s *permissionService) Request(ctx context.Context, opts CreatePermissionRequest) (allowed bool, err error) {
+	observer, _ := ctx.Value(requestObserverKey{}).(RequestObserver)
+	if observer != nil {
+		observer(ctx, opts, "requested")
+		defer func() {
+			status := "denied"
+			switch {
+			case err != nil:
+				status = "canceled"
+			case allowed:
+				status = "granted"
+			}
+			observer(context.WithoutCancel(ctx), opts, status)
+		}()
+	}
 	if s.skip {
 		return true, nil
 	}

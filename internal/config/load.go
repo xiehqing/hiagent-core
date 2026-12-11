@@ -66,6 +66,9 @@ func Load(workingDir, dataDir string, db *sql.DB, debug bool) (*ConfigStore, err
 	if err := cfg.ValidateHooks(); err != nil {
 		return nil, fmt.Errorf("invalid hook configuration: %w", err)
 	}
+	if err := cfg.validateCompaction(); err != nil {
+		return nil, err
+	}
 
 	if !isInsideWorktree() {
 		const depth = 2

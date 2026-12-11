@@ -75,6 +75,31 @@ func (r *Runner) Hooks() []config.HookConfig {
 // Run executes all matching hooks for the given event and tool, returning
 // an aggregated result.
 func (r *Runner) Run(ctx context.Context, eventName, sessionID, toolName, toolInputJSON string) (AggregateResult, error) {
+	return r.run(ctx, eventName, sessionID, toolName, toolInputJSON, nil)
+}
+
+// Events keeps each event's matcher list separate.
+type Events map[string]*Runner
+
+func ForConfig(cfg *config.ConfigStore) Events {
+	events := make(Events, len(cfg.Config().Hooks))
+	dir := cfg.WorkingDir()
+	for name, entries := range cfg.Config().Hooks {
+		if len(entries) > 0 {
+			events[name] = NewRunner(entries, dir, dir)
+		}
+	}
+	return events
+}
+
+// Fire runs an observational hook. Its output cannot alter an executed action.
+func (e Events) Fire(ctx context.Context, event, sessionID, toolName, input string, details Details) {
+	if runner := e[event]; runner != nil {
+		_, _ = runner.run(ctx, event, sessionID, toolName, input, &details)
+	}
+}
+
+func (r *Runner) run(ctx context.Context, eventName, sessionID, toolName, toolInputJSON string, details *Details) (AggregateResult, error) {
 	matching := r.matchingHooks(toolName)
 	if len(matching) == 0 {
 		return AggregateResult{Decision: DecisionNone}, nil
@@ -92,7 +117,7 @@ func (r *Runner) Run(ctx context.Context, eventName, sessionID, toolName, toolIn
 	}
 
 	envVars := BuildEnv(eventName, toolName, sessionID, r.cwd, r.projectDir, toolInputJSON)
-	payload := BuildPayload(eventName, sessionID, r.cwd, toolName, toolInputJSON)
+	payload := buildPayload(eventName, sessionID, r.cwd, toolName, toolInputJSON, details)
 
 	results := make([]HookResult, len(deduped))
 	var wg sync.WaitGroup

@@ -5,9 +5,9 @@ import (
 	"database/sql"
 	"embed"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 
@@ -15,33 +15,21 @@ import (
 	"github.com/pressly/goose/v3"
 )
 
-var (
-	pragmas = map[string]string{
-		"foreign_keys":  "ON",
-		"journal_mode":  "WAL",
-		"page_size":     "4096",
-		"cache_size":    "-8000",
-		"synchronous":   "NORMAL",
-		"secure_delete": "ON",
-		"busy_timeout":  "30000",
-	}
-	gooseInitOnce sync.Once
-	gooseInitErr  error
-)
+var pragmas = map[string]string{
+	"foreign_keys":  "ON",
+	"journal_mode":  "WAL",
+	"page_size":     "4096",
+	"cache_size":    "-8000",
+	"synchronous":   "NORMAL",
+	"secure_delete": "ON",
+	"busy_timeout":  "30000",
+}
 
 //go:embed migrations/*.sql
 var FS embed.FS
 
 //go:embed migrations_mysql/*.sql
 var mysqlFS embed.FS
-
-func init() {
-	goose.SetBaseFS(FS)
-
-	if testing.Testing() {
-		goose.SetLogger(goose.NopLogger())
-	}
-}
 
 // Connect opens a SQLite database connection and runs migrations.
 func Connect(ctx context.Context, dataDir string) (*sql.DB, error) {
@@ -60,26 +48,18 @@ func Connect(ctx context.Context, dataDir string) (*sql.DB, error) {
 		return nil, fmt.Errorf("failed to connect to database: %w", err)
 	}
 
-	if err := InitMigrations(db); err != nil {
+	if err := initMigrations(ctx, db); err != nil {
 		slog.Error("Failed to initialize goose", "error", err)
+		db.Close()
 		return nil, err
 	}
 
 	return db, nil
 }
 
-func initGoose() error {
-	gooseInitOnce.Do(func() {
-		goose.SetBaseFS(FS)
-		gooseInitErr = goose.SetDialect("sqlite3")
-	})
-
-	return gooseInitErr
-}
-
 type migrationConfig struct {
 	baseFS  embed.FS
-	dialect string
+	dialect goose.Dialect
 	dir     string
 }
 
@@ -120,7 +100,7 @@ func ConnectMySQL(ctx context.Context, dsn string) (*sql.DB, error) {
 		return nil, fmt.Errorf("failed to connect to mysql database: %w", err)
 	}
 
-	if err := InitMigrations(db); err != nil {
+	if err := initMigrations(ctx, db); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -129,21 +109,27 @@ func ConnectMySQL(ctx context.Context, dsn string) (*sql.DB, error) {
 }
 
 func InitMigrations(db *sql.DB) error {
+	return initMigrations(context.Background(), db)
+}
+
+func initMigrations(ctx context.Context, db *sql.DB) error {
 	cfg, err := migrationConfigForDB(db)
 	if err != nil {
 		return err
 	}
-	if cfg.dialect == "sqlite3" {
-		if err := initGoose(); err != nil {
-			return fmt.Errorf("failed to initialize goose: %w", err)
-		}
-	} else {
-		goose.SetBaseFS(cfg.baseFS)
-		if err := goose.SetDialect(cfg.dialect); err != nil {
-			return fmt.Errorf("failed to set %s dialect: %w", cfg.dialect, err)
-		}
+	source, err := fs.Sub(cfg.baseFS, cfg.dir)
+	if err != nil {
+		return fmt.Errorf("failed to open %s migrations: %w", cfg.dialect, err)
 	}
-	if err := goose.Up(db, cfg.dir); err != nil {
+	var options []goose.ProviderOption
+	if testing.Testing() {
+		options = append(options, goose.WithLogger(goose.NopLogger()))
+	}
+	provider, err := goose.NewProvider(cfg.dialect, db, source, options...)
+	if err != nil {
+		return fmt.Errorf("failed to initialize %s migrations: %w", cfg.dialect, err)
+	}
+	if _, err := provider.Up(ctx); err != nil {
 		return fmt.Errorf("failed to apply migrations: %w", err)
 	}
 	return nil
@@ -154,13 +140,13 @@ func migrationConfigForDB(db *sql.DB) (migrationConfig, error) {
 	case dialectSQLite:
 		return migrationConfig{
 			baseFS:  FS,
-			dialect: "sqlite3",
+			dialect: goose.DialectSQLite3,
 			dir:     "migrations",
 		}, nil
 	case dialectMySQL:
 		return migrationConfig{
 			baseFS:  mysqlFS,
-			dialect: "mysql",
+			dialect: goose.DialectMySQL,
 			dir:     "migrations_mysql",
 		}, nil
 	default:
