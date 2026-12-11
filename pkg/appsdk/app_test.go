@@ -1,36 +1,33 @@
 package appsdk
 
 import (
-	"charm.land/fantasy"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/xiehqing/hiagent-core/internal/message"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
+
+	"charm.land/fantasy"
+	"github.com/stretchr/testify/require"
+
+	"github.com/xiehqing/hiagent-core/internal/message"
 )
 
 func TestAppRun(t *testing.T) {
-	var opts = []Option{
-		WithWorkDir("C:\\projectData\\biddata\\ceshi\\bid\\test"),
-		WithSkipPermissionRequests(true),
-		//WithConfigScope(config.ScopeWorkspace),
-		WithDebug(false),
-		//WithSelectedProvider("deepseek"),
-		//WithSelectedModel("deepseek-reasoner"),
-	}
-	app, err := New(context.Background(), nil, opts...)
-	if err != nil {
-		t.Error(err)
-		return
-	}
-	res, err := app.SubmitMessage(context.Background(), "浣犲ソ", "asdasda", false)
-	if err != nil {
-		t.Error(err)
-		return
-	}
-	t.Log(res.Response.Content)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeSDKTestReply(w, "SDK answer")
+	}))
+	t.Cleanup(model.Close)
+	app := newSDKTestApp(t, ctx, model.URL)
+	res, err := app.SubmitMessage(ctx, "Hello", "appsdk-test-run", false)
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, "SDK answer", res.Response.Content.Text())
 }
 
 type RunResponse struct {

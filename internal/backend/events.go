@@ -11,15 +11,15 @@ import (
 	"github.com/xiehqing/hiagent-core/internal/pubsub"
 )
 
-// SubscribeEvents returns a per-caller event channel for a workspace.
-// Each caller receives all events; multiple callers do not compete.
-func (b *Backend) SubscribeEvents(ctx context.Context, workspaceID string) (<-chan pubsub.Event[tea.Msg], error) {
+// SubscribeEvents returns a workspace event channel and a signal for a gap in that channel.
+func (b *Backend) SubscribeEvents(ctx context.Context, workspaceID string) (<-chan pubsub.Event[tea.Msg], <-chan struct{}, error) {
 	ws, err := b.GetWorkspace(workspaceID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	return ws.Events(ctx), nil
+	events, overflow := ws.EventsWithOverflow(ctx)
+	return events, overflow, nil
 }
 
 // GetLSPStates returns the state of all LSP clients.

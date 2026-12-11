@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -23,6 +24,7 @@ import (
 	"github.com/xiehqing/hiagent-core/internal/proto"
 	"github.com/xiehqing/hiagent-core/internal/pubsub"
 	"github.com/xiehqing/hiagent-core/internal/session"
+	"github.com/xiehqing/hiagent-core/internal/ui/util"
 )
 
 // ClientWorkspace implements the Workspace interface by delegating all
@@ -32,6 +34,12 @@ import (
 type ClientWorkspace struct {
 	client *client.Client
 
+	subCtx        context.Context
+	subCancel     context.CancelFunc
+	recoveryMu    sync.Mutex
+	registration  *proto.Workspace
+	respawnServer func(context.Context) error
+
 	mu sync.RWMutex
 	ws proto.Workspace
 }
@@ -39,20 +47,38 @@ type ClientWorkspace struct {
 // NewClientWorkspace creates a new ClientWorkspace that proxies all
 // operations through the given client SDK. The ws parameter is the
 // proto.Workspace snapshot returned by the server at creation time.
-func NewClientWorkspace(c *client.Client, ws proto.Workspace) *ClientWorkspace {
+func NewClientWorkspace(c *client.Client, ws proto.Workspace, opts ...ClientWorkspaceOption) *ClientWorkspace {
 	if ws.Config != nil {
 		ws.Config.SetupAgents()
 	}
-	return &ClientWorkspace{
-		client: c,
-		ws:     ws,
+	ctx, cancel := context.WithCancel(context.Background())
+	w := &ClientWorkspace{
+		client:    c,
+		subCtx:    ctx,
+		subCancel: cancel,
+		ws:        ws,
+	}
+	for _, opt := range opts {
+		opt(w)
+	}
+	return w
+}
+
+type ClientWorkspaceOption func(*ClientWorkspace)
+
+// WithWorkspaceRecovery retains the original registration, including its database settings.
+func WithWorkspaceRecovery(registration proto.Workspace, respawn func(context.Context) error) ClientWorkspaceOption {
+	return func(w *ClientWorkspace) {
+		w.registration = &registration
+		w.respawnServer = respawn
 	}
 }
 
 // refreshWorkspace re-fetches the workspace from the server, updating
 // the cached snapshot. Called after config-mutating operations.
 func (w *ClientWorkspace) refreshWorkspace() {
-	updated, err := w.client.GetWorkspace(context.Background(), w.ws.ID)
+	id := w.workspaceID()
+	updated, err := w.client.GetWorkspace(context.Background(), id)
 	if err != nil {
 		slog.Error("Failed to refresh workspace", "error", err)
 		return
@@ -61,8 +87,10 @@ func (w *ClientWorkspace) refreshWorkspace() {
 		updated.Config.SetupAgents()
 	}
 	w.mu.Lock()
-	w.ws = *updated
-	w.mu.Unlock()
+	defer w.mu.Unlock()
+	if w.ws.ID == id {
+		w.ws = *updated
+	}
 }
 
 // cached returns a snapshot of the cached workspace.
@@ -539,28 +567,102 @@ func (w *ClientWorkspace) DisableDockerMCP() error {
 
 // -- Lifecycle --
 
+// EventsReconnectedMsg signals that a fresh workspace event stream is open.
+type EventsReconnectedMsg struct{}
+
 func (w *ClientWorkspace) Subscribe(program *tea.Program) {
 	defer log.RecoverPanic("ClientWorkspace.Subscribe", func() {
 		slog.Info("TUI subscription panic: attempting graceful shutdown")
 		program.Quit()
 	})
 
-	evc, err := w.client.SubscribeEvents(context.Background(), w.workspaceID())
-	if err != nil {
-		slog.Error("Failed to subscribe to events", "error", err)
-		return
-	}
+	w.runSubscription(program.Send)
+}
 
-	for ev := range evc {
-		translated := translateEvent(ev)
-		if translated != nil {
-			program.Send(translated)
+func (w *ClientWorkspace) runSubscription(send func(tea.Msg)) {
+	const initialBackoff = 250 * time.Millisecond
+	backoff := initialBackoff
+	disconnected := false
+	for w.subCtx.Err() == nil {
+		evc, err := w.client.SubscribeEvents(w.subCtx, w.workspaceID())
+		if err == nil {
+			if disconnected {
+				send(EventsReconnectedMsg{})
+				disconnected = false
+			}
+			backoff = initialBackoff
+			for ev := range evc {
+				if translated := translateEvent(ev); translated != nil {
+					send(translated)
+				}
+			}
+		}
+		if w.subCtx.Err() != nil {
+			return
+		}
+		if !disconnected {
+			disconnected = true
+			send(util.NewWarnMsg("Server event stream disconnected. Reconnecting…"))
+		}
+		if errors.Is(err, client.ErrWorkspaceNotFound) && w.registration != nil {
+			if err := w.recoverWorkspace(); err == nil {
+				backoff = initialBackoff
+				continue
+			} else if w.subCtx.Err() == nil {
+				slog.Warn("Failed to restore workspace", "error", err)
+			}
+		} else if err != nil && w.respawnServer != nil {
+			if err := w.respawnServer(w.subCtx); err != nil && w.subCtx.Err() == nil {
+				slog.Debug("Could not restart the local server", "error", err)
+			}
+		}
+		slog.Debug("Reconnecting workspace event stream", "error", err, "retry_in", backoff)
+		select {
+		case <-w.subCtx.Done():
+			return
+		case <-time.After(backoff):
+			backoff = min(backoff*2, 5*time.Second)
 		}
 	}
 }
 
+func (w *ClientWorkspace) recoverWorkspace() error {
+	w.recoveryMu.Lock()
+	defer w.recoveryMu.Unlock()
+	if err := w.subCtx.Err(); err != nil {
+		return err
+	}
+
+	// Finish a registration in progress before Shutdown deletes the workspace.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(w.subCtx), 5*time.Second)
+	defer cancel()
+	registration := *w.registration
+	registration.YOLO = w.cached().YOLO
+	created, err := w.client.CreateWorkspace(ctx, registration)
+	if err != nil {
+		return err
+	}
+	if created.Config != nil {
+		created.Config.SetupAgents()
+	}
+	w.mu.Lock()
+	w.ws = *created
+	w.mu.Unlock()
+	if created.Config != nil && created.Config.IsConfigured() {
+		if err := w.InitCoderAgent(ctx); err != nil && w.subCtx.Err() == nil {
+			slog.Warn("Failed to initialize the agent after workspace recovery", "error", err)
+		}
+	}
+	return nil
+}
+
 func (w *ClientWorkspace) Shutdown() {
-	_ = w.client.DeleteWorkspace(context.Background(), w.workspaceID())
+	w.subCancel()
+	w.recoveryMu.Lock()
+	defer w.recoveryMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = w.client.DeleteWorkspace(ctx, w.workspaceID())
 }
 
 // translateEvent converts proto-typed SSE events into the domain types

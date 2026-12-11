@@ -131,14 +131,13 @@ func assignIfNil[T any](ptr **T, val T) {
 }
 
 func DefaultDataDir(workingDir, dataDir string) string {
-	var d string
-	if dataDir != "" {
-		d = dataDir
-	}
-	if path, ok := fsext.LookupClosest(workingDir, defaultDataDirectory); ok {
-		d = path
-	} else {
-		d = filepath.Join(workingDir, defaultDataDirectory)
+	d := dataDir
+	if d == "" {
+		if path, ok := fsext.LookupClosest(workingDir, defaultDataDirectory); ok {
+			d = path
+		} else {
+			d = filepath.Join(workingDir, defaultDataDirectory)
+		}
 	}
 	if d != "" {
 		os.MkdirAll(d, 0755)

@@ -20,6 +20,8 @@ import (
 	"github.com/xiehqing/hiagent-core/internal/pubsub"
 )
 
+var ErrWorkspaceNotFound = errors.New("workspace not found")
+
 // ListWorkspaces retrieves all workspaces from the server.
 func (c *Client) ListWorkspaces(ctx context.Context) ([]proto.Workspace, error) {
 	rsp, err := c.get(ctx, "/workspaces", nil, nil)
@@ -99,25 +101,27 @@ func (c *Client) SubscribeEvents(ctx context.Context, id string) (<-chan any, er
 
 	if rsp.StatusCode != http.StatusOK {
 		rsp.Body.Close()
+		if rsp.StatusCode == http.StatusNotFound {
+			return nil, ErrWorkspaceNotFound
+		}
 		return nil, fmt.Errorf("failed to subscribe to events: status code %d", rsp.StatusCode)
 	}
 
 	go func() {
 		defer rsp.Body.Close()
+		defer close(events)
 
 		scr := bufio.NewReader(rsp.Body)
 		for {
 			line, err := scr.ReadBytes('\n')
-			if errors.Is(err, io.EOF) {
-				break
-			}
 			if err != nil {
-				slog.Error("Reading from events stream", "error", err)
-				time.Sleep(time.Second * 2)
-				continue
+				if ctx.Err() == nil && !errors.Is(err, io.EOF) {
+					slog.Warn("Events stream ended", "error", err)
+				}
+				return
 			}
 			line = bytes.TrimSpace(line)
-			if len(line) == 0 {
+			if len(line) == 0 || line[0] == ':' {
 				continue
 			}
 
@@ -135,42 +139,38 @@ func (c *Client) SubscribeEvents(ctx context.Context, id string) (<-chan any, er
 				continue
 			}
 
+			var ev any
 			switch p.Type {
 			case pubsub.PayloadTypeLSPEvent:
-				var e pubsub.Event[proto.LSPEvent]
-				_ = json.Unmarshal(p.Payload, &e)
-				sendEvent(ctx, events, e)
+				ev, err = decodeEvent[proto.LSPEvent](p.Payload)
 			case pubsub.PayloadTypeMCPEvent:
-				var e pubsub.Event[proto.MCPEvent]
-				_ = json.Unmarshal(p.Payload, &e)
-				sendEvent(ctx, events, e)
+				ev, err = decodeEvent[proto.MCPEvent](p.Payload)
 			case pubsub.PayloadTypePermissionRequest:
-				var e pubsub.Event[proto.PermissionRequest]
-				_ = json.Unmarshal(p.Payload, &e)
-				sendEvent(ctx, events, e)
+				ev, err = decodeEvent[proto.PermissionRequest](p.Payload)
 			case pubsub.PayloadTypePermissionNotification:
-				var e pubsub.Event[proto.PermissionNotification]
-				_ = json.Unmarshal(p.Payload, &e)
-				sendEvent(ctx, events, e)
+				ev, err = decodeEvent[proto.PermissionNotification](p.Payload)
 			case pubsub.PayloadTypeMessage:
-				var e pubsub.Event[proto.Message]
-				_ = json.Unmarshal(p.Payload, &e)
-				sendEvent(ctx, events, e)
+				ev, err = decodeEvent[proto.Message](p.Payload)
 			case pubsub.PayloadTypeSession:
-				var e pubsub.Event[proto.Session]
-				_ = json.Unmarshal(p.Payload, &e)
-				sendEvent(ctx, events, e)
+				ev, err = decodeEvent[proto.Session](p.Payload)
 			case pubsub.PayloadTypeFile:
-				var e pubsub.Event[proto.File]
-				_ = json.Unmarshal(p.Payload, &e)
-				sendEvent(ctx, events, e)
+				ev, err = decodeEvent[proto.File](p.Payload)
 			case pubsub.PayloadTypeAgentEvent:
-				var e pubsub.Event[proto.AgentEvent]
-				_ = json.Unmarshal(p.Payload, &e)
-				sendEvent(ctx, events, e)
+				ev, err = decodeEvent[proto.AgentEvent](p.Payload)
+			case pubsub.PayloadTypeRunComplete:
+				ev, err = decodeEvent[proto.RunComplete](p.Payload)
 			default:
 				slog.Warn("Unknown event type", "type", p.Type)
 				continue
+			}
+			if err != nil {
+				slog.Warn("Unmarshaling event", "type", p.Type, "error", err)
+				continue
+			}
+			select {
+			case events <- ev:
+			case <-ctx.Done():
+				return
 			}
 		}
 	}()
@@ -178,14 +178,10 @@ func (c *Client) SubscribeEvents(ctx context.Context, id string) (<-chan any, er
 	return events, nil
 }
 
-func sendEvent(ctx context.Context, evc chan any, ev any) {
-	slog.Info("Event received", "event", fmt.Sprintf("%T %+v", ev, ev))
-	select {
-	case evc <- ev:
-	case <-ctx.Done():
-		close(evc)
-		return
-	}
+func decodeEvent[T any](payload json.RawMessage) (pubsub.Event[T], error) {
+	var event pubsub.Event[T]
+	err := json.Unmarshal(payload, &event)
+	return event, err
 }
 
 // GetLSPDiagnostics retrieves LSP diagnostics for a specific LSP client.
@@ -336,35 +332,37 @@ func (c *Client) UpdateAgent(ctx context.Context, id string) error {
 
 // SendMessage sends a message to the agent for a workspace.
 func (c *Client) SendMessage(ctx context.Context, id string, sessionID, prompt string, attachments ...message.Attachment) error {
-	return c.sendMessage(ctx, id, sessionID, prompt, false, attachments)
+	return c.sendMessage(ctx, id, proto.AgentMessage{SessionID: sessionID, Prompt: prompt}, attachments)
 }
 
 func (c *Client) SendInteractiveMessage(ctx context.Context, id, sessionID, prompt string, attachments ...message.Attachment) error {
-	return c.sendMessage(ctx, id, sessionID, prompt, true, attachments)
+	return c.sendMessage(ctx, id, proto.AgentMessage{SessionID: sessionID, Prompt: prompt, ReportBackgroundJobs: true}, attachments)
 }
 
-func (c *Client) sendMessage(ctx context.Context, id, sessionID, prompt string, reportJobs bool, attachments []message.Attachment) error {
-	protoAttachments := make([]proto.Attachment, len(attachments))
+func (c *Client) SendTrackedMessage(ctx context.Context, id, sessionID, runID, prompt string) error {
+	return c.sendMessage(ctx, id, proto.AgentMessage{SessionID: sessionID, Prompt: prompt, RunID: runID}, nil)
+}
+
+func (c *Client) sendMessage(ctx context.Context, id string, msg proto.AgentMessage, attachments []message.Attachment) error {
+	msg.Attachments = make([]proto.Attachment, len(attachments))
 	for i, a := range attachments {
-		protoAttachments[i] = proto.Attachment{
+		msg.Attachments[i] = proto.Attachment{
 			FilePath: a.FilePath,
 			FileName: a.FileName,
 			MimeType: a.MimeType,
 			Content:  a.Content,
 		}
 	}
-	rsp, err := c.post(ctx, fmt.Sprintf("/workspaces/%s/agent", id), nil, jsonBody(proto.AgentMessage{
-		SessionID:            sessionID,
-		Prompt:               prompt,
-		Attachments:          protoAttachments,
-		ReportBackgroundJobs: reportJobs,
-	}), http.Header{"Content-Type": []string{"application/json"}})
+	rsp, err := c.post(ctx, fmt.Sprintf("/workspaces/%s/agent", id), nil, jsonBody(msg), http.Header{"Content-Type": []string{"application/json"}})
 	if err != nil {
 		return fmt.Errorf("failed to send message to agent: %w", err)
 	}
 	defer rsp.Body.Close()
 	if rsp.StatusCode != http.StatusOK {
 		return fmt.Errorf("failed to send message to agent: status code %d", rsp.StatusCode)
+	}
+	if msg.RunID != "" && rsp.Header.Get(proto.RunIDHeader) != msg.RunID {
+		return errors.New("the server did not acknowledge the run ID")
 	}
 	return nil
 }

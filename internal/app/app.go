@@ -125,7 +125,12 @@ func NewWithOptions(ctx context.Context, conn *sql.DB, store *config.ConfigStore
 		config:         store,
 		runtimeOptions: options,
 
-		events:             pubsub.NewBroker[tea.Msg](),
+		events: pubsub.NewCoalescingBroker(func(event pubsub.Event[tea.Msg]) string {
+			if messageEvent, ok := event.Payload.(pubsub.Event[message.Message]); ok {
+				return message.StreamingEventKey(messageEvent)
+			}
+			return ""
+		}),
 		serviceEventsWG:    &sync.WaitGroup{},
 		tuiWG:              &sync.WaitGroup{},
 		agentNotifications: pubsub.NewBroker[notify.Notification](),
@@ -188,9 +193,19 @@ func (app *App) Events(ctx context.Context) <-chan pubsub.Event[tea.Msg] {
 	return app.events.Subscribe(ctx)
 }
 
+// EventsWithOverflow also signals when the subscriber falls behind.
+func (app *App) EventsWithOverflow(ctx context.Context) (<-chan pubsub.Event[tea.Msg], <-chan struct{}) {
+	return app.events.SubscribeWithOverflow(ctx)
+}
+
 // SendEvent publishes a message to all event subscribers.
 func (app *App) SendEvent(msg tea.Msg) {
 	app.events.Publish(pubsub.UpdatedEvent, msg)
+}
+
+// SendTerminalEvent gives subscribers a brief chance to accept a terminal result.
+func (app *App) SendTerminalEvent(ctx context.Context, msg tea.Msg) {
+	app.events.PublishMustDeliver(ctx, pubsub.UpdatedEvent, msg)
 }
 
 // AgentNotifications returns the broker for agent notification events.

@@ -23,6 +23,8 @@ type Workspace struct {
 	Version string         `json:"version,omitempty"`
 	Config  *config.Config `json:"config,omitempty"`
 	Env     []string       `json:"env,omitempty"`
+	// RegistrationID lets clients retry registration after losing the response.
+	RegistrationID string `json:"registration_id,omitempty"`
 }
 
 // Error represents an error response.
@@ -49,7 +51,20 @@ type AgentMessage struct {
 	Prompt               string       `json:"prompt"`
 	Attachments          []Attachment `json:"attachments,omitempty"`
 	ReportBackgroundJobs bool         `json:"report_background_jobs,omitempty"`
+	RunID                string       `json:"run_id,omitempty"`
 }
+
+// RunComplete is the terminal result for an AgentMessage with a RunID.
+type RunComplete struct {
+	SessionID string `json:"session_id"`
+	RunID     string `json:"run_id"`
+	Text      string `json:"text,omitempty"`
+	Error     string `json:"error,omitempty"`
+	Cancelled bool   `json:"cancelled,omitempty"`
+}
+
+// RunIDHeader confirms that the server understood the tracked run request.
+const RunIDHeader = "X-HiAgent-Run-ID"
 
 // AgentSession represents a session with its busy status.
 type AgentSession struct {

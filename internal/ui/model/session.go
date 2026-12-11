@@ -7,17 +7,23 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/xiehqing/hiagent-core/internal/agent"
+	agenttools "github.com/xiehqing/hiagent-core/internal/agent/tools"
 	"github.com/xiehqing/hiagent-core/internal/diff"
 	"github.com/xiehqing/hiagent-core/internal/fsext"
 	"github.com/xiehqing/hiagent-core/internal/history"
+	"github.com/xiehqing/hiagent-core/internal/message"
+	"github.com/xiehqing/hiagent-core/internal/pubsub"
 	"github.com/xiehqing/hiagent-core/internal/session"
 	"github.com/xiehqing/hiagent-core/internal/ui/common"
 	"github.com/xiehqing/hiagent-core/internal/ui/styles"
 	"github.com/xiehqing/hiagent-core/internal/ui/util"
+	"github.com/xiehqing/hiagent-core/internal/workspace"
 )
 
 // loadSessionMsg is a message indicating that a session and its files have
@@ -26,6 +32,109 @@ type loadSessionMsg struct {
 	session   *session.Session
 	files     []SessionFile
 	readFiles []string
+}
+
+type sessionMessages struct {
+	messages []message.Message
+	nested   map[string][]message.Message
+}
+
+func loadSessionMessages(ctx context.Context, ws workspace.Workspace, sessionID string) (sessionMessages, error) {
+	messages, err := ws.ListMessages(ctx, sessionID)
+	if err != nil {
+		return sessionMessages{}, err
+	}
+	nested := make(map[string][]message.Message)
+	var loadNested func([]message.Message)
+	loadNested = func(messages []message.Message) {
+		for _, msg := range messages {
+			for _, call := range msg.ToolCalls() {
+				if call.Name != agent.AgentToolName && call.Name != agenttools.AgenticFetchToolName {
+					continue
+				}
+				id := ws.CreateAgentToolSessionID(msg.ID, call.ID)
+				if _, seen := nested[id]; seen {
+					continue
+				}
+				children, _ := ws.ListMessages(ctx, id)
+				nested[id] = children
+				loadNested(children)
+			}
+		}
+	}
+	loadNested(messages)
+	return sessionMessages{messages: messages, nested: nested}, ctx.Err()
+}
+
+// sessionResync tracks live events received while reading a replacement snapshot.
+type sessionResync struct {
+	id             string
+	sessionUpdated bool
+	events         map[string][]pubsub.Event[message.Message]
+}
+
+type sessionResyncedMsg struct {
+	request  *sessionResync
+	session  *session.Session
+	messages sessionMessages
+	err      error
+}
+
+func (m *UI) reloadSessionMessages(refreshSession bool) tea.Cmd {
+	request := &sessionResync{
+		id:     m.session.ID,
+		events: make(map[string][]pubsub.Event[message.Message]),
+	}
+	m.sessionResync = request
+	ws := m.com.Workspace
+	return func() tea.Msg {
+		ctx := context.Background()
+		result := sessionResyncedMsg{request: request}
+		if refreshSession {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+
+			sess, err := ws.GetSession(ctx, request.id)
+			if err != nil {
+				result.err = err
+				return result
+			}
+			result.session = &sess
+		}
+		result.messages, result.err = loadSessionMessages(ctx, ws, request.id)
+		return result
+	}
+}
+
+// mergeSessionEvents preserves snapshot ordering and applies concurrent changes by ID.
+func mergeSessionEvents(snapshot []message.Message, events []pubsub.Event[message.Message]) []message.Message {
+	positions := make(map[string]int, len(snapshot))
+	for i, msg := range snapshot {
+		positions[msg.ID] = i
+	}
+	for _, event := range events {
+		msg := event.Payload
+		i, exists := positions[msg.ID]
+		if exists && snapshot[i].UpdatedAt > msg.UpdatedAt {
+			continue
+		}
+		switch event.Type {
+		case pubsub.DeletedEvent:
+			if exists {
+				snapshot[i] = message.Message{}
+				delete(positions, msg.ID)
+			}
+		case pubsub.CreatedEvent, pubsub.UpdatedEvent:
+			if exists {
+				snapshot[i] = msg
+			} else {
+				positions[msg.ID] = len(snapshot)
+				snapshot = append(snapshot, msg)
+			}
+		}
+	}
+	return slices.DeleteFunc(snapshot, func(msg message.Message) bool { return msg.ID == "" })
 }
 
 // lspFilePaths returns deduplicated file paths from both modified and read

@@ -281,6 +281,7 @@ func logFinalAppConfigBindings(store *config.ConfigStore) {
 	)
 }
 
+// SubmitMessage waits for the result of this prompt, including time spent queued.
 func (a *App) SubmitMessage(ctx context.Context, prompt string, continueSessionID string, useLast bool) (*fantasy.AgentResult, error) {
 	if a.AppInstance.AgentCoordinator == nil {
 		return nil, fmt.Errorf("sdk.SubmitMessage: agent coordinator is nil")
@@ -302,7 +303,7 @@ func (a *App) SubmitMessage(ctx context.Context, prompt string, continueSessionI
 	} else {
 		slog.Info("sdk.SubmitMessage: created session for sdk run", "session_id", session.ID)
 	}
-	return a.AppInstance.AgentCoordinator.Run(ctx, session.ID, prompt)
+	return a.AppInstance.AgentCoordinator.Run(agent.WithTrackedRun(ctx), session.ID, prompt)
 }
 
 func (a *App) resolveSession(ctx context.Context, continueSessionID string, useLast bool) (session.Session, error) {

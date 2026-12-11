@@ -22,6 +22,8 @@ import (
 // proper JSON tags. Returns nil if the event type is unrecognized.
 func wrapEvent(ev any) *pubsub.Payload {
 	switch e := ev.(type) {
+	case pubsub.Event[proto.RunComplete]:
+		return envelope(pubsub.PayloadTypeRunComplete, e)
 	case pubsub.Event[app.LSPEvent]:
 		return envelope(pubsub.PayloadTypeLSPEvent, pubsub.Event[proto.LSPEvent]{
 			Type: e.Type,

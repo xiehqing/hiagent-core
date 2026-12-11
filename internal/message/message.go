@@ -45,9 +45,19 @@ type service struct {
 
 func NewService(q messageQuerier) Service {
 	return &service{
-		Broker: pubsub.NewBroker[Message](),
+		Broker: pubsub.NewCoalescingBroker(StreamingEventKey),
 		q:      q,
 	}
+}
+
+// StreamingEventKey identifies a replaceable assistant snapshot. Creation,
+// deletion and completed messages are delivered as separate events.
+func StreamingEventKey(event pubsub.Event[Message]) string {
+	msg := event.Payload
+	if event.Type == pubsub.UpdatedEvent && msg.Role == Assistant && msg.FinishPart() == nil {
+		return msg.ID
+	}
+	return ""
 }
 
 func (s *service) Delete(ctx context.Context, id string) error {

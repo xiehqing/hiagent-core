@@ -42,11 +42,12 @@ hiagent login copilot
 	},
 	Args: cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		c, ws, cleanup, err := connectToServer(cmd)
+		conn, err := connectToServer(cmd)
 		if err != nil {
 			return err
 		}
-		defer cleanup()
+		defer conn.close()
+		c, ws := conn.client, conn.workspace
 
 		progressEnabled := ws.Config.Options.Progress == nil || *ws.Config.Options.Progress
 		if progressEnabled && supportsProgressBar() {

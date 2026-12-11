@@ -85,6 +85,18 @@ type SessionAgentCall struct {
 	NonInteractive   bool
 	jobContext       context.Context
 	task             *subAgentTask
+	waitForTurn      bool
+}
+
+type queuedCall struct {
+	SessionAgentCall
+	ctx  context.Context
+	done chan runResult
+}
+
+type runResult struct {
+	result *fantasy.AgentResult
+	err    error
 }
 
 type SessionAgent interface {
@@ -130,7 +142,7 @@ type sessionAgent struct {
 	jobWorkspaceID       string
 	dataDir              string
 
-	messageQueue   *csync.Map[string, []SessionAgentCall]
+	messageQueue   *csync.Map[string, []queuedCall]
 	activeRequests *csync.Map[string, *activeCancel]
 	dispatchMu     *csync.Map[string, *sync.Mutex]
 	dispatchCreate sync.Mutex
@@ -171,7 +183,7 @@ func NewSessionAgent(
 		cfg:                  opts.Config,
 		jobWorkspaceID:       opts.JobWorkspaceID,
 		dataDir:              opts.DataDirectory,
-		messageQueue:         csync.NewMap[string, []SessionAgentCall](),
+		messageQueue:         csync.NewMap[string, []queuedCall](),
 		activeRequests:       csync.NewMap[string, *activeCancel](),
 		dispatchMu:           csync.NewMap[string, *sync.Mutex](),
 	}
@@ -191,30 +203,16 @@ func (a *sessionAgent) sessionMu(sessionID string) *sync.Mutex {
 	return mu
 }
 
-// beginRun atomically chooses between becoming the active run and joining the
-// queue. The returned context is canceled through activeCancel.
-func (a *sessionAgent) beginRun(ctx context.Context, call SessionAgentCall) (context.Context, *activeCancel, bool) {
-	mu := a.sessionMu(call.SessionID)
-	mu.Lock()
-	defer mu.Unlock()
-	if ctx.Err() != nil {
-		return nil, nil, false
-	}
-
-	if a.IsSessionBusy(call.SessionID) {
-		existing, _ := a.messageQueue.Get(call.SessionID)
-		a.messageQueue.Set(call.SessionID, append(slices.Clone(existing), call))
-		return nil, nil, false
-	}
-
-	runCtx := context.WithValue(ctx, tools.SessionIDContextKey, call.SessionID)
+// reserveRun marks a session busy. The caller holds its dispatch lock.
+func (a *sessionAgent) reserveRun(ctx context.Context, sessionID string) (context.Context, *activeCancel) {
+	runCtx := context.WithValue(ctx, tools.SessionIDContextKey, sessionID)
 	genCtx, cancel := context.WithCancel(runCtx)
 	active := &activeCancel{cancel: cancel}
-	a.activeRequests.Set(call.SessionID, active)
-	return genCtx, active, true
+	a.activeRequests.Set(sessionID, active)
+	return genCtx, active
 }
 
-func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (_ *fantasy.AgentResult, runErr error) {
+func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy.AgentResult, error) {
 	if call.Prompt == "" && !message.ContainsTextAttachment(call.Attachments) {
 		return nil, ErrEmptyPrompt
 	}
@@ -222,12 +220,98 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (_ *fanta
 		return nil, ErrSessionMissing
 	}
 
-	genCtx, active, started := a.beginRun(ctx, call)
-	if !started {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	mu := a.sessionMu(call.SessionID)
+	mu.Lock()
+	if !a.IsSessionBusy(call.SessionID) {
+		genCtx, active := a.reserveRun(ctx, call.SessionID)
+		mu.Unlock()
+		return a.runReserved(ctx, genCtx, active, call)
+	}
+	queued := queuedCall{SessionAgentCall: call}
+	if call.waitForTurn {
+		queued.ctx = ctx
+		queued.done = make(chan runResult, 1)
+	}
+	existing, _ := a.messageQueue.Get(call.SessionID)
+	a.messageQueue.Set(call.SessionID, append(slices.Clone(existing), queued))
+	mu.Unlock()
+	if queued.done == nil {
+		return nil, nil
+	}
+	select {
+	case result := <-queued.done:
+		return result.result, result.err
+	case <-ctx.Done():
+		mu.Lock()
+		pending, _ := a.messageQueue.Get(call.SessionID)
+		a.messageQueue.Set(call.SessionID, slices.DeleteFunc(slices.Clone(pending), func(item queuedCall) bool {
+			return item.done == queued.done
+		}))
+		mu.Unlock()
 		return nil, ctx.Err()
 	}
-	defer active.cancel()
-	defer a.activeRequests.CompareAndDelete(call.SessionID, active)
+}
+
+func (a *sessionAgent) runReserved(ctx, genCtx context.Context, active *activeCancel, call SessionAgentCall) (*fantasy.AgentResult, error) {
+	defer a.advanceQueue(ctx, call.SessionID, active)
+	if err := genCtx.Err(); err != nil {
+		return nil, err
+	}
+	return a.runTurn(ctx, genCtx, call)
+}
+
+// advanceQueue reserves the next run before releasing the session lock.
+func (a *sessionAgent) advanceQueue(ctx context.Context, sessionID string, active *activeCancel) {
+	mu := a.sessionMu(sessionID)
+	mu.Lock()
+	defer mu.Unlock()
+	active.cancel()
+	a.activeRequests.CompareAndDelete(sessionID, active)
+	queued, _ := a.messageQueue.Take(sessionID)
+	for i, next := range queued {
+		nextCtx := next.ctx
+		if nextCtx == nil {
+			nextCtx = context.WithoutCancel(ctx)
+		}
+		if err := nextCtx.Err(); err != nil {
+			next.done <- runResult{err: err}
+			continue
+		}
+		a.messageQueue.Set(sessionID, queued[i+1:])
+		genCtx, reservation := a.reserveRun(nextCtx, sessionID)
+		go func() {
+			result, err := a.runReserved(nextCtx, genCtx, reservation, next.SessionAgentCall)
+			if next.done != nil {
+				next.done <- runResult{result: result, err: err}
+			} else if err != nil && !errors.Is(err, context.Canceled) {
+				slog.Error("Queued prompt failed", "session_id", sessionID, "error", err)
+			}
+		}()
+		return
+	}
+}
+
+// takeFollowups keeps prompts with completion waiters at turn boundaries.
+func (a *sessionAgent) takeFollowups(call SessionAgentCall) []queuedCall {
+	if call.waitForTurn {
+		return nil
+	}
+	mu := a.sessionMu(call.SessionID)
+	mu.Lock()
+	defer mu.Unlock()
+	queued, _ := a.messageQueue.Get(call.SessionID)
+	count := 0
+	for count < len(queued) && queued[count].done == nil {
+		count++
+	}
+	a.messageQueue.Set(call.SessionID, queued[count:])
+	return queued[:count]
+}
+
+func (a *sessionAgent) runTurn(ctx, genCtx context.Context, call SessionAgentCall) (_ *fantasy.AgentResult, runErr error) {
 	events := a.hookEvents()
 	events.Fire(genCtx, hooks.EventTurnStart, call.SessionID, "", "", hooks.Details{})
 	finishTurn := sync.OnceFunc(func() {
@@ -338,10 +422,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (_ *fanta
 			// Use latest tools (updated by SetTools when MCP tools change).
 			prepared.Tools = a.toolsWithCache()
 
-			mu := a.sessionMu(call.SessionID)
-			mu.Lock()
-			queuedCalls, _ := a.messageQueue.Take(call.SessionID)
-			mu.Unlock()
+			queuedCalls := slices.Clone(a.takeFollowups(call))
 			if call.task != nil {
 				model, instructions := call.task.prepareStep()
 				if model != nil {
@@ -350,12 +431,12 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (_ *fanta
 					prepared.Model = taskStepModel{LanguageModel: stepModel.Model, config: model}
 				}
 				for _, instruction := range instructions {
-					queuedCalls = append(queuedCalls, SessionAgentCall{SessionID: call.SessionID, Prompt: instruction})
+					queuedCalls = append(queuedCalls, queuedCall{SessionAgentCall: SessionAgentCall{SessionID: call.SessionID, Prompt: instruction}})
 				}
 			}
 			var newMessages []fantasy.Message
 			for _, queued := range queuedCalls {
-				userMessage, createErr := a.createUserMessage(callContext, queued)
+				userMessage, createErr := a.createUserMessage(callContext, queued.SessionAgentCall)
 				if createErr != nil {
 					return callContext, prepared, createErr
 				}
@@ -668,32 +749,21 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (_ *fanta
 			return result, err
 		}
 		// If the agent wasn't done...
-		if len(currentAssistant.ToolCalls()) > 0 {
+		if currentAssistant != nil && len(currentAssistant.ToolCalls()) > 0 {
 			call.Prompt = fmt.Sprintf("The previous session was interrupted because it got too long, the initial user request was: `%s`", call.Prompt)
+			if call.waitForTurn {
+				finishTurn()
+				return a.runTurn(ctx, genCtx, call)
+			}
 			mu := a.sessionMu(call.SessionID)
 			mu.Lock()
 			existing, _ := a.messageQueue.Get(call.SessionID)
-			a.messageQueue.Set(call.SessionID, append(slices.Clone(existing), call))
+			a.messageQueue.Set(call.SessionID, append(slices.Clone(existing), queuedCall{SessionAgentCall: call}))
 			mu.Unlock()
 		}
 	}
 
-	finishTurn()
-	// Release active request before processing queued messages.
-	mu := a.sessionMu(call.SessionID)
-	mu.Lock()
-	a.activeRequests.CompareAndDelete(call.SessionID, active)
-	active.cancel()
-	queuedMessages, ok := a.messageQueue.Get(call.SessionID)
-	if !ok || len(queuedMessages) == 0 {
-		mu.Unlock()
-		return result, err
-	}
-	// There are queued messages restart the loop.
-	firstQueuedMessage := queuedMessages[0]
-	a.messageQueue.Set(call.SessionID, slices.Clone(queuedMessages[1:]))
-	mu.Unlock()
-	return a.Run(ctx, firstQueuedMessage)
+	return result, err
 }
 
 func (a *sessionAgent) Summarize(ctx context.Context, sessionID string, opts fantasy.ProviderOptions) error {
@@ -707,8 +777,7 @@ func (a *sessionAgent) Summarize(ctx context.Context, sessionID string, opts fan
 	active := &activeCancel{cancel: cancel}
 	a.activeRequests.Set(sessionID, active)
 	mu.Unlock()
-	defer a.activeRequests.CompareAndDelete(sessionID, active)
-	defer active.cancel()
+	defer a.advanceQueue(ctx, sessionID, active)
 	return a.summarize(ctx, genCtx, sessionID, opts)
 }
 
@@ -1200,19 +1269,22 @@ func (a *sessionAgent) Cancel(sessionID string) {
 		active.cancel()
 	}
 
-	if a.QueuedPrompts(sessionID) > 0 {
-		slog.Debug("Clearing queued prompts", "session_id", sessionID)
-		a.messageQueue.Del(sessionID)
-	}
+	a.clearQueue(sessionID)
 }
 
 func (a *sessionAgent) ClearQueue(sessionID string) {
 	mu := a.sessionMu(sessionID)
 	mu.Lock()
 	defer mu.Unlock()
-	if a.QueuedPrompts(sessionID) > 0 {
-		slog.Debug("Clearing queued prompts", "session_id", sessionID)
-		a.messageQueue.Del(sessionID)
+	a.clearQueue(sessionID)
+}
+
+func (a *sessionAgent) clearQueue(sessionID string) {
+	queued, _ := a.messageQueue.Take(sessionID)
+	for _, call := range queued {
+		if call.done != nil {
+			call.done <- runResult{err: context.Canceled}
+		}
 	}
 }
 

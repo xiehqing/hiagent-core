@@ -171,6 +171,13 @@ func NewCoordinator(
 	return c, nil
 }
 
+type trackedRunKey struct{}
+
+// WithTrackedRun makes Run wait for the submitted prompt's own turn.
+func WithTrackedRun(ctx context.Context) context.Context {
+	return context.WithValue(ctx, trackedRunKey{}, true)
+}
+
 // Run implements Coordinator.
 func (c *coordinator) Run(ctx context.Context, sessionID string, prompt string, attachments ...message.Attachment) (*fantasy.AgentResult, error) {
 	if err := c.readyWg.Wait(); err != nil {
@@ -232,6 +239,7 @@ func (c *coordinator) Run(ctx context.Context, sessionID string, prompt string, 
 			FrequencyPenalty: freqPenalty,
 			PresencePenalty:  presPenalty,
 			jobContext:       jobContext,
+			waitForTurn:      ctx.Value(trackedRunKey{}) == true,
 		})
 	}
 	beforeLoaded := c.skillTracker.LoadedNames()

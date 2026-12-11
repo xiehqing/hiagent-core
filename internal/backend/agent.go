@@ -2,13 +2,16 @@ package backend
 
 import (
 	"context"
+	"errors"
 
 	"github.com/xiehqing/hiagent-core/internal/agent"
 	"github.com/xiehqing/hiagent-core/internal/config"
+	"github.com/xiehqing/hiagent-core/internal/message"
 	"github.com/xiehqing/hiagent-core/internal/proto"
+	"github.com/xiehqing/hiagent-core/internal/pubsub"
 )
 
-// SendMessage sends a prompt to the agent coordinator for the given
+// SendMessage sends a prompt and its attachments to the agent coordinator for the given
 // workspace and session.
 func (b *Backend) SendMessage(ctx context.Context, workspaceID string, msg proto.AgentMessage) error {
 	ws, err := b.GetWorkspace(workspaceID)
@@ -23,8 +26,31 @@ func (b *Backend) SendMessage(ctx context.Context, workspaceID string, msg proto
 	if msg.ReportBackgroundJobs {
 		ctx = agent.WithBackgroundJobReports(ctx)
 	}
-	_, err = ws.AgentCoordinator.Run(ctx, msg.SessionID, msg.Prompt)
-	return err
+
+	var attachments []message.Attachment
+	if len(msg.Attachments) > 0 {
+		attachments = make([]message.Attachment, len(msg.Attachments))
+		for i, attachment := range msg.Attachments {
+			attachments[i] = message.Attachment(attachment)
+		}
+	}
+	if msg.RunID == "" {
+		_, err = ws.AgentCoordinator.Run(ctx, msg.SessionID, msg.Prompt, attachments...)
+		return err
+	}
+
+	result, err := ws.AgentCoordinator.Run(agent.WithTrackedRun(ctx), msg.SessionID, msg.Prompt, attachments...)
+	completion := proto.RunComplete{SessionID: msg.SessionID, RunID: msg.RunID}
+	switch {
+	case errors.Is(err, context.Canceled):
+		completion.Cancelled = true
+	case err != nil:
+		completion.Error = err.Error()
+	case result != nil:
+		completion.Text = result.Response.Content.Text()
+	}
+	ws.SendTerminalEvent(context.WithoutCancel(ctx), pubsub.Event[proto.RunComplete]{Type: pubsub.UpdatedEvent, Payload: completion})
+	return nil
 }
 
 // GetAgentInfo returns the agent's model and busy status.

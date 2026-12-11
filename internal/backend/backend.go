@@ -5,10 +5,12 @@ package backend
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
 	"runtime"
+	"sync"
 
 	"github.com/google/uuid"
 	"github.com/xiehqing/hiagent-core/internal/app"
@@ -28,6 +30,7 @@ var (
 	ErrPathRequired            = errors.New("path is required")
 	ErrInvalidPermissionAction = errors.New("invalid permission action")
 	ErrUnknownCommand          = errors.New("unknown command")
+	ErrWorkspaceRegistration   = errors.New("invalid or conflicting workspace registration")
 )
 
 // ShutdownFunc is called when the backend needs to trigger a server
@@ -37,20 +40,22 @@ type ShutdownFunc func()
 // Backend provides transport-agnostic business logic for the HiAgent
 // server. It manages workspaces and delegates to [app.App] services.
 type Backend struct {
-	workspaces *csync.Map[string, *Workspace]
-	cfg        *config.ConfigStore
-	ctx        context.Context
-	shutdownFn ShutdownFunc
+	workspaceMu sync.Mutex
+	workspaces  *csync.Map[string, *Workspace]
+	cfg         *config.ConfigStore
+	ctx         context.Context
+	shutdownFn  ShutdownFunc
 }
 
 // Workspace represents a running [app.App] workspace with its
 // associated resources and state.
 type Workspace struct {
 	*app.App
-	ID   string
-	Path string
-	Cfg  *config.ConfigStore
-	Env  []string
+	ID       string
+	Path     string
+	Cfg      *config.ConfigStore
+	Env      []string
+	database [32]byte
 }
 
 // New creates a new [Backend].
@@ -89,8 +94,25 @@ func (b *Backend) CreateWorkspace(args proto.Workspace) (*Workspace, proto.Works
 		return nil, proto.Workspace{}, ErrPathRequired
 	}
 
-	id := uuid.New().String()
+	b.workspaceMu.Lock()
+	defer b.workspaceMu.Unlock()
+
+	id := uuid.NewString()
 	dataDir := config.DefaultDataDir(args.Path, args.DataDir)
+	database := sha256.Sum256([]byte(args.Driver + "\x00" + args.DSN))
+	if args.RegistrationID != "" {
+		registration, err := uuid.Parse(args.RegistrationID)
+		if err != nil || registration == uuid.Nil {
+			return nil, proto.Workspace{}, ErrWorkspaceRegistration
+		}
+		id = registration.String()
+		if ws, ok := b.workspaces.Get(id); ok {
+			if ws.Path != args.Path || ws.database != database || ws.Cfg.Config().Options.DataDirectory != dataDir {
+				return nil, proto.Workspace{}, ErrWorkspaceRegistration
+			}
+			return ws, workspaceToProto(ws), nil
+		}
+	}
 	conn, err := db.ConnectWithOption(b.ctx, args.Driver, dataDir, args.DSN)
 	if err != nil {
 		return nil, proto.Workspace{}, fmt.Errorf("failed to connect to database: %w", err)
@@ -113,11 +135,12 @@ func (b *Backend) CreateWorkspace(args proto.Workspace) (*Workspace, proto.Works
 	}
 
 	ws := &Workspace{
-		App:  appWorkspace,
-		ID:   id,
-		Path: args.Path,
-		Cfg:  cfg,
-		Env:  args.Env,
+		App:      appWorkspace,
+		ID:       id,
+		Path:     args.Path,
+		Cfg:      cfg,
+		Env:      args.Env,
+		database: database,
 	}
 
 	b.workspaces.Set(id, ws)
@@ -149,11 +172,13 @@ func (b *Backend) CreateWorkspace(args proto.Workspace) (*Workspace, proto.Works
 // DeleteWorkspace shuts down and removes a workspace. If it was the
 // last workspace, the shutdown callback is invoked.
 func (b *Backend) DeleteWorkspace(id string) {
-	ws, ok := b.workspaces.Get(id)
-	if ok {
-		ws.Shutdown()
+	b.workspaceMu.Lock()
+	defer b.workspaceMu.Unlock()
+	ws, ok := b.workspaces.Take(id)
+	if !ok {
+		return
 	}
-	b.workspaces.Del(id)
+	ws.Shutdown()
 
 	if b.workspaces.Len() == 0 && b.shutdownFn != nil {
 		slog.Info("Last workspace removed, shutting down server...")

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/xiehqing/hiagent-core/internal/backend"
 	"github.com/xiehqing/hiagent-core/internal/proto"
@@ -199,9 +200,9 @@ func (c *controllerV1) handleGetWorkspaceProviders(w http.ResponseWriter, r *htt
 //	@Failure		500	{object}	proto.Error
 //	@Router			/workspaces/{id}/events [get]
 func (c *controllerV1) handleGetWorkspaceEvents(w http.ResponseWriter, r *http.Request) {
-	flusher := http.NewResponseController(w)
+	controller := http.NewResponseController(w)
 	id := r.PathValue("id")
-	events, err := c.backend.SubscribeEvents(r.Context(), id)
+	events, overflow, err := c.backend.SubscribeEvents(r.Context(), id)
 	if err != nil {
 		c.handleError(w, r, err)
 		return
@@ -210,12 +211,29 @@ func (c *controllerV1) handleGetWorkspaceEvents(w http.ResponseWriter, r *http.R
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
+	if err := writeEventStream(w, controller, ""); err != nil {
+		return
+	}
 
+	heartbeat := time.NewTicker(15 * time.Second)
+	defer heartbeat.Stop()
 	for {
+		// Prefer closing a stream with a gap to sending more stale backlog.
+		select {
+		case <-overflow:
+			return
+		default:
+		}
 		select {
 		case <-r.Context().Done():
 			c.server.logDebug(r, "Stopping event stream")
 			return
+		case <-overflow:
+			return
+		case <-heartbeat.C:
+			if err := writeEventStream(w, controller, ": keepalive\n\n"); err != nil {
+				return
+			}
 		case ev, ok := <-events:
 			if !ok {
 				return
@@ -231,10 +249,31 @@ func (c *controllerV1) handleGetWorkspaceEvents(w http.ResponseWriter, r *http.R
 				continue
 			}
 
-			fmt.Fprintf(w, "data: %s\n\n", data)
-			flusher.Flush()
+			if err := writeEventStream(w, controller, "data: "+string(data)+"\n\n"); err != nil {
+				return
+			}
 		}
 	}
+}
+
+func writeEventStream(w http.ResponseWriter, controller *http.ResponseController, data string) error {
+	// Bound writes to clients that stopped reading so overflow can end the stream.
+	if err := controller.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	if data != "" {
+		if _, err := fmt.Fprint(w, data); err != nil {
+			return err
+		}
+	}
+	if err := controller.Flush(); err != nil {
+		return err
+	}
+	err := controller.SetWriteDeadline(time.Time{})
+	if errors.Is(err, http.ErrNotSupported) {
+		return nil
+	}
+	return err
 }
 
 // handleGetWorkspaceLSPs lists LSP clients for a workspace.
@@ -686,6 +725,9 @@ func (c *controllerV1) handlePostWorkspaceAgent(w http.ResponseWriter, r *http.R
 		c.handleError(w, r, err)
 		return
 	}
+	if msg.RunID != "" {
+		w.Header().Set(proto.RunIDHeader, msg.RunID)
+	}
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -962,6 +1004,8 @@ func (c *controllerV1) handleError(w http.ResponseWriter, r *http.Request, err e
 	case errors.Is(err, backend.ErrAgentNotInitialized):
 		status = http.StatusBadRequest
 	case errors.Is(err, backend.ErrPathRequired):
+		status = http.StatusBadRequest
+	case errors.Is(err, backend.ErrWorkspaceRegistration):
 		status = http.StatusBadRequest
 	case errors.Is(err, backend.ErrInvalidPermissionAction):
 		status = http.StatusBadRequest

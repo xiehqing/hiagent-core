@@ -155,9 +155,10 @@ type (
 
 // UI represents the main user interface model.
 type UI struct {
-	com          *common.Common
-	session      *session.Session
-	sessionFiles []SessionFile
+	com           *common.Common
+	session       *session.Session
+	sessionFiles  []SessionFile
+	sessionResync *sessionResync
 
 	// keeps track of read files while we don't have a session id
 	sessionFileReads []string
@@ -503,6 +504,35 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if cmd := m.handleAgentNotification(msg.Payload); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
+	case workspace.EventsReconnectedMsg:
+		ws := m.com.Workspace
+		cmds = append(cmds, func() tea.Msg {
+			return mcpStateChangedMsg{states: ws.MCPGetStates()}
+		})
+		if m.hasSession() {
+			cmds = append(cmds, m.reloadSessionMessages(true))
+		}
+	case sessionResyncedMsg:
+		if msg.request == nil || msg.request != m.sessionResync || !m.hasSession() || m.session.ID != msg.request.id {
+			break
+		}
+		m.sessionResync = nil
+		if msg.err != nil {
+			cmds = append(cmds, util.ReportError(msg.err))
+			break
+		}
+		if msg.session != nil && (!msg.request.sessionUpdated || msg.session.UpdatedAt > m.session.UpdatedAt) {
+			m.session = msg.session
+		}
+		for id, events := range msg.request.events {
+			if id == m.session.ID {
+				msg.messages.messages = mergeSessionEvents(msg.messages.messages, events)
+			} else {
+				msg.messages.nested[id] = mergeSessionEvents(msg.messages.nested[id], events)
+			}
+		}
+		cmds = append(cmds, m.setSessionMessages(msg.messages))
+		m.updateLayoutAndSize()
 	case loadSessionMsg:
 		if m.forceCompactMode {
 			m.isCompact = true
@@ -510,15 +540,8 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.setState(uiChat, m.focus)
 		m.session = msg.session
 		m.sessionFiles = msg.files
-		cmds = append(cmds, m.startLSPs(msg.lspFilePaths()))
-		msgs, err := m.com.Workspace.ListMessages(context.Background(), m.session.ID)
-		if err != nil {
-			cmds = append(cmds, util.ReportError(err))
-			break
-		}
-		if cmd := m.setSessionMessages(msgs); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
+		m.chat.ClearMessages()
+		cmds = append(cmds, m.startLSPs(msg.lspFilePaths()), m.reloadSessionMessages(false))
 		if hasInProgressTodo(m.session.Todos) {
 			// only start spinner if there is an in-progress todo
 			if m.isAgentBusy() {
@@ -587,6 +610,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			break
 		}
 		if m.session != nil && msg.Payload.ID == m.session.ID {
+			if m.sessionResync != nil {
+				m.sessionResync.sessionUpdated = true
+			}
 			prevHasInProgress := hasInProgressTodo(m.session.Todos)
 			m.session = &msg.Payload
 			if !prevHasInProgress && hasInProgressTodo(m.session.Todos) {
@@ -599,6 +625,12 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Check if this is a child session message for an agent tool.
 		if m.session == nil {
 			break
+		}
+		if m.sessionResync != nil {
+			id := msg.Payload.SessionID
+			if _, _, child := m.com.Workspace.ParseAgentToolSessionID(id); id == m.session.ID || child {
+				m.sessionResync.events[id] = append(m.sessionResync.events[id], msg)
+			}
 		}
 		if msg.Payload.SessionID != m.session.ID {
 			// This might be a child session message from an agent tool.
@@ -918,7 +950,8 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 // setSessionMessages sets the messages for the current session in the chat
-func (m *UI) setSessionMessages(msgs []message.Message) tea.Cmd {
+func (m *UI) setSessionMessages(snapshot sessionMessages) tea.Cmd {
+	msgs := snapshot.messages
 	var cmds []tea.Cmd
 	// Build tool result map to link tool calls with their results
 	msgPtrs := make([]*message.Message, len(msgs))
@@ -949,7 +982,7 @@ func (m *UI) setSessionMessages(msgs []message.Message) tea.Cmd {
 	}
 
 	// Load nested tool calls for agent/agentic_fetch tools.
-	m.loadNestedToolCalls(items)
+	m.setNestedToolCalls(items, snapshot.nested)
 
 	// If the user switches between sessions while the agent is working we want
 	// to make sure the animations are shown.
@@ -969,8 +1002,8 @@ func (m *UI) setSessionMessages(msgs []message.Message) tea.Cmd {
 	return tea.Sequence(cmds...)
 }
 
-// loadNestedToolCalls recursively loads nested tool calls for agent/agentic_fetch tools.
-func (m *UI) loadNestedToolCalls(items []chat.MessageItem) {
+// setNestedToolCalls renders the nested tool calls loaded with the session.
+func (m *UI) setNestedToolCalls(items []chat.MessageItem, nested map[string][]message.Message) {
 	for _, item := range items {
 		nestedContainer, ok := item.(chat.NestedToolContainer)
 		if !ok {
@@ -987,9 +1020,8 @@ func (m *UI) loadNestedToolCalls(items []chat.MessageItem) {
 		// Get the agent tool session ID.
 		agentSessionID := m.com.Workspace.CreateAgentToolSessionID(messageID, tc.ID)
 
-		// Fetch nested messages.
-		nestedMsgs, err := m.com.Workspace.ListMessages(context.Background(), agentSessionID)
-		if err != nil || len(nestedMsgs) == 0 {
+		nestedMsgs := nested[agentSessionID]
+		if len(nestedMsgs) == 0 {
 			continue
 		}
 
@@ -1020,7 +1052,7 @@ func (m *UI) loadNestedToolCalls(items []chat.MessageItem) {
 		for i, nt := range nestedTools {
 			nestedMessageItems[i] = nt
 		}
-		m.loadNestedToolCalls(nestedMessageItems)
+		m.setNestedToolCalls(nestedMessageItems, nested)
 
 		// Set nested tools on the parent.
 		nestedContainer.SetNestedTools(nestedTools)
@@ -3388,6 +3420,7 @@ func (m *UI) newSession() tea.Cmd {
 	}
 
 	m.session = nil
+	m.sessionResync = nil
 	m.sessionFiles = nil
 	m.sessionFileReads = nil
 	m.setState(uiLanding, uiFocusEditor)

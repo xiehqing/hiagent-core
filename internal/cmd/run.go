@@ -14,6 +14,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/exp/charmtone"
 	"github.com/charmbracelet/x/term"
+	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 	"github.com/xiehqing/hiagent-core/internal/client"
 	"github.com/xiehqing/hiagent-core/internal/config"
@@ -95,11 +96,12 @@ hiagent run --continue "Follow up on your last response"
 		}
 
 		if useClientServer() {
-			c, ws, cleanup, err := connectToServer(cmd)
+			conn, err := connectToServer(cmd)
 			if err != nil {
 				return err
 			}
-			defer cleanup()
+			defer conn.close()
+			c, ws := conn.client, conn.workspace
 
 			event.AppInitialized()
 
@@ -243,12 +245,14 @@ func runNonInteractive(
 		return fmt.Errorf("failed to subscribe to events: %w", err)
 	}
 
-	if err := c.SendMessage(ctx, ws.ID, sess.ID, prompt); err != nil {
-		return fmt.Errorf("failed to send message: %w", err)
-	}
+	// Drain the stream while the server processes the POST.
+	runID := uuid.NewString()
+	submitted := make(chan error, 1)
+	go func(result chan<- error) {
+		result <- c.SendTrackedMessage(ctx, ws.ID, sess.ID, runID, prompt)
+	}(submitted)
 
-	messageReadBytes := make(map[string]int)
-	var printed bool
+	var completion *proto.RunComplete
 
 	defer func() {
 		if progress && stderrTTY {
@@ -257,60 +261,46 @@ func runNonInteractive(
 		_, _ = fmt.Fprintln(os.Stdout)
 	}()
 
-	for {
+	for submitted != nil || completion == nil {
 		if progress && stderrTTY {
 			_, _ = fmt.Fprintf(os.Stderr, ansi.SetIndeterminateProgressBar)
 		}
 
 		select {
+		case err := <-submitted:
+			submitted = nil
+			if err != nil {
+				return fmt.Errorf("failed to send message: %w", err)
+			}
+
 		case ev, ok := <-events:
 			if !ok {
 				stopSpinner()
-				return nil
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				return fmt.Errorf("server event stream ended before the run completed")
 			}
 
-			switch e := ev.(type) {
-			case pubsub.Event[proto.Message]:
-				msg := e.Payload
-				if msg.SessionID != sess.ID || msg.Role != proto.Assistant || len(msg.Parts) == 0 {
-					continue
-				}
+			if e, ok := ev.(pubsub.Event[proto.RunComplete]); ok && e.Payload.RunID == runID && e.Payload.SessionID == sess.ID {
+				completion = &e.Payload
+				events = nil
 				stopSpinner()
-
-				content := msg.Content().String()
-				readBytes := messageReadBytes[msg.ID]
-
-				if len(content) < readBytes {
-					slog.Error("Non-interactive: message content shorter than read bytes",
-						"message_length", len(content), "read_bytes", readBytes)
-					return fmt.Errorf("message content is shorter than read bytes: %d < %d", len(content), readBytes)
-				}
-
-				part := content[readBytes:]
-				if readBytes == 0 {
-					part = strings.TrimLeft(part, " \t")
-				}
-				if printed || strings.TrimSpace(part) != "" {
-					printed = true
-					fmt.Fprint(os.Stdout, part)
-				}
-				messageReadBytes[msg.ID] = len(content)
-
-				if msg.IsFinished() {
-					return nil
-				}
-
-			case pubsub.Event[proto.AgentEvent]:
-				if e.Payload.Error != nil {
-					stopSpinner()
-					return fmt.Errorf("agent error: %w", e.Payload.Error)
-				}
 			}
 
 		case <-ctx.Done():
 			stopSpinner()
 			return ctx.Err()
 		}
+	}
+	switch {
+	case completion.Cancelled:
+		return fmt.Errorf("agent run was canceled")
+	case completion.Error != "":
+		return fmt.Errorf("agent run failed: %s", completion.Error)
+	default:
+		_, err := fmt.Fprint(os.Stdout, strings.TrimLeft(completion.Text, " \t"))
+		return err
 	}
 }
 
