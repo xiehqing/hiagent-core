@@ -538,11 +538,7 @@ func closeMCPSession(session *gomcp.ClientSession, cancel context.CancelFunc) {
 }
 
 func mcpTimeout(cfg MCPConfig) time.Duration {
-	timeout := cfg.Timeout
-	if timeout <= 0 {
-		timeout = 15
-	}
-	return time.Duration(timeout) * time.Second
+	return internalMCPConfig(cfg).ConnectionTimeout()
 }
 
 func isMethodNotFoundError(err error) bool {
@@ -570,8 +566,6 @@ type mcpHeaderRoundTripper struct {
 
 func (rt mcpHeaderRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	clone := req.Clone(req.Context())
-	for key, value := range rt.headers {
-		clone.Header.Set(key, value)
-	}
+	internalconfig.ApplyMCPHeaders(clone.Header, rt.headers)
 	return http.DefaultTransport.RoundTrip(clone)
 }

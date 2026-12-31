@@ -76,9 +76,7 @@ func (t *remoteTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	request := req.Clone(req.Context())
-	for key, value := range t.headers {
-		request.Header.Set(key, value)
-	}
+	config.ApplyMCPHeaders(request.Header, t.headers)
 	if t.oauth == nil {
 		return http.DefaultTransport.RoundTrip(request)
 	}

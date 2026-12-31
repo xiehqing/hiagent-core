@@ -3,7 +3,6 @@
 package mcp
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -301,7 +300,7 @@ func getOrRenewClient(ctx context.Context, cfg *config.ConfigStore, name string)
 	m := cfg.Config().MCP[name]
 	state, _ := states.Get(name)
 
-	timeout := mcpTimeout(m)
+	timeout := m.ConnectionTimeout()
 	pingCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	err := sess.Ping(pingCtx, nil)
@@ -348,7 +347,7 @@ func updateState(name string, state State, err error, client *ClientSession, cou
 }
 
 func createSession(ctx context.Context, name string, m config.MCPConfig, resolver config.VariableResolver) (*ClientSession, error) {
-	timeout := mcpTimeout(m)
+	timeout := m.ConnectionTimeout()
 	mcpCtx, cancel := context.WithCancel(ctx)
 	cancelTimer := time.AfterFunc(timeout, cancel)
 
@@ -472,13 +471,6 @@ func createTransport(ctx context.Context, m config.MCPConfig, resolver config.Va
 	default:
 		return nil, fmt.Errorf("unsupported mcp type: %s", m.Type)
 	}
-}
-
-func mcpTimeout(m config.MCPConfig) time.Duration {
-	if m.OAuth != nil && m.Timeout == 0 {
-		return 2 * time.Minute
-	}
-	return time.Duration(cmp.Or(m.Timeout, 15)) * time.Second
 }
 
 func stdioCheck(old *exec.Cmd) error {

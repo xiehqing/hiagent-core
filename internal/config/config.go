@@ -175,7 +175,7 @@ type MCPConfig struct {
 	URL           string            `json:"url,omitempty" jsonschema:"description=URL for HTTP or SSE MCP servers,format=uri,example=http://localhost:3000/mcp"`
 	Disabled      bool              `json:"disabled,omitempty" jsonschema:"description=Whether this MCP server is disabled,default=false"`
 	DisabledTools []string          `json:"disabled_tools,omitempty" jsonschema:"description=List of tools from this MCP server to disable,example=get-library-doc"`
-	Timeout       int               `json:"timeout,omitempty" jsonschema:"description=Timeout in seconds for MCP server connections,default=15,example=30,example=60,example=120"`
+	Timeout       int               `json:"timeout,omitempty" jsonschema:"description=Timeout in seconds for MCP server connections,default=45,example=30,example=60,example=120"`
 
 	// TODO: maybe make it possible to get the value from the env
 	Headers map[string]string `json:"headers,omitempty" jsonschema:"description=HTTP headers for HTTP/SSE MCP servers"`
@@ -207,6 +207,27 @@ func (m MCPs) Sorted() []MCP {
 		return strings.Compare(a.Name, b.Name)
 	})
 	return sorted
+}
+
+// ConnectionTimeout gives interactive OAuth flows extra time unless explicitly configured.
+func (m MCPConfig) ConnectionTimeout() time.Duration {
+	if m.Timeout > 0 {
+		return time.Duration(m.Timeout) * time.Second
+	}
+	if m.OAuth != nil {
+		return 2 * time.Minute
+	}
+	return 45 * time.Second
+}
+
+// ApplyMCPHeaders identifies the client to gateways while respecting custom headers.
+func ApplyMCPHeaders(dst http.Header, headers map[string]string) {
+	for key, value := range headers {
+		dst.Set(key, value)
+	}
+	if strings.TrimSpace(dst.Get("User-Agent")) == "" {
+		dst.Set("User-Agent", "HiAgent-MCP/1.0")
+	}
 }
 
 func (m MCPConfig) ResolvedEnv() []string {
