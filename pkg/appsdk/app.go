@@ -16,7 +16,6 @@ import (
 	"github.com/pkg/errors"
 
 	"github.com/xiehqing/hiagent-core/internal/agent"
-	mcpclient "github.com/xiehqing/hiagent-core/internal/agent/tools/mcp"
 	"github.com/xiehqing/hiagent-core/internal/app"
 	"github.com/xiehqing/hiagent-core/internal/config"
 	"github.com/xiehqing/hiagent-core/internal/db"
@@ -166,17 +165,7 @@ func applyAppConfigOptions(store *config.ConfigStore, cfg AppConfig) error {
 		store.Config().MCP = make(config.MCPs, len(cfg.MCPServers))
 		mcpNames := make([]string, 0, len(cfg.MCPServers))
 		for name, server := range cfg.MCPServers {
-			store.Config().MCP[name] = config.MCPConfig{
-				Command:       server.Command,
-				Env:           cloneStringMap(server.Env),
-				Args:          append([]string(nil), server.Args...),
-				Type:          config.MCPType(server.Type),
-				URL:           server.URL,
-				Disabled:      server.Disabled,
-				DisabledTools: append([]string(nil), server.DisabledTools...),
-				Timeout:       server.Timeout,
-				Headers:       cloneStringMap(server.Headers),
-			}
+			store.Config().MCP[name] = internalMCPConfig(server)
 			mcpNames = append(mcpNames, fmt.Sprintf("%s(%s)", name, server.Type))
 		}
 		slices.Sort(mcpNames)
@@ -241,17 +230,6 @@ func applyAppConfigOptions(store *config.ConfigStore, cfg AppConfig) error {
 	return nil
 }
 
-func cloneStringMap(in map[string]string) map[string]string {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(in))
-	for key, value := range in {
-		out[key] = value
-	}
-	return out
-}
-
 func logFinalAppConfigBindings(store *config.ConfigStore) {
 	if store == nil || store.Config() == nil {
 		return
@@ -286,7 +264,7 @@ func (a *App) SubmitMessage(ctx context.Context, prompt string, continueSessionI
 	if a.AppInstance.AgentCoordinator == nil {
 		return nil, fmt.Errorf("sdk.SubmitMessage: agent coordinator is nil")
 	}
-	if err := mcpclient.WaitForInit(ctx); err != nil {
+	if err := a.AppInstance.MCP.WaitForInit(ctx); err != nil {
 		return nil, fmt.Errorf("sdk.SubmitMessage: failed to wait for mcp initialization: %w", err)
 	}
 	if err := a.AppInstance.AgentCoordinator.UpdateModels(ctx); err != nil {

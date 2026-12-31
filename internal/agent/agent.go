@@ -126,6 +126,7 @@ type activeCancel struct {
 }
 
 type sessionAgent struct {
+	mcp                *mcp.Manager
 	largeModel         *csync.Value[Model]
 	smallModel         *csync.Value[Model]
 	systemPromptPrefix *csync.Value[string]
@@ -149,6 +150,7 @@ type sessionAgent struct {
 }
 
 type SessionAgentOptions struct {
+	MCP                  *mcp.Manager
 	LargeModel           Model
 	SmallModel           Model
 	SystemPromptPrefix   string
@@ -169,6 +171,7 @@ func NewSessionAgent(
 	opts SessionAgentOptions,
 ) SessionAgent {
 	return &sessionAgent{
+		mcp:                  opts.MCP,
 		largeModel:           csync.NewValue(opts.LargeModel),
 		smallModel:           csync.NewValue(opts.SmallModel),
 		systemPromptPrefix:   csync.NewValue(opts.SystemPromptPrefix),
@@ -326,7 +329,7 @@ func (a *sessionAgent) runTurn(ctx, genCtx context.Context, call SessionAgentCal
 	promptPrefix := a.systemPromptPrefix.Get()
 	var instructions strings.Builder
 
-	for _, server := range mcp.GetStates() {
+	for _, server := range a.mcp.GetStates() {
 		if server.State != mcp.StateConnected {
 			continue
 		}

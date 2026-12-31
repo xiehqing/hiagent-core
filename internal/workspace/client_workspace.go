@@ -510,6 +510,7 @@ func (w *ClientWorkspace) MCPGetStates() map[string]mcp.ClientInfo {
 	result := make(map[string]mcp.ClientInfo, len(states))
 	for k, v := range states {
 		result[k] = mcp.ClientInfo{
+			Prompts: v.Prompts, Resources: v.Resources,
 			Name:  v.Name,
 			State: mcp.State(v.State),
 			Error: v.Error,

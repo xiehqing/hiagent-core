@@ -156,6 +156,28 @@ hiagent schema
 
 ## Remote MCP and background execution
 
+### MCP connections and timeouts
+
+Each App owns its MCP connections, tools, prompts, resources, and notifications. Workspaces can reuse a server name independently. For a request-response HTTP server, pass an option like this to `appsdk.New`.
+
+```go
+seconds := 120
+option := appsdk.WithMCPServer("catalog", appsdk.MCPConfig{
+    Type:                 appsdk.MCPTypeHTTP,
+    URL:                  "https://example.com/mcp",
+    Timeout:              45,
+    ToolTimeout:          &seconds,
+    DisableStandaloneSSE: true,
+})
+```
+
+- `disable_standalone_sse` defaults to `false`. Set it to `true` to skip the separate server notification GET for Streamable HTTP. SSE responses to POST requests still work. Keep the default for live server notifications. Legacy `sse` and `stdio` ignore this setting. One-shot HTTP inspection methods always skip the standalone GET.
+- `timeout` applies separately to connection setup and each list request. It defaults to 45 seconds, or 120 seconds with OAuth. A ping waits at most 10 seconds.
+- `tool_timeout` bounds each tool call, resource read, and prompt retrieval in seconds. The default is 600. Set an explicit nonpositive value to disable this limit. A shorter caller deadline takes precedence.
+- A timed-out list keeps its last good snapshot. The client retries stale lists with backoff or after a successful call. It never replays the tool call to refresh a list.
+
+### Remote sign-in and background execution
+
 Set `"oauth": {}` on an individual HTTP or SSE MCP server in `hiagent.json` to enable browser sign-in with dynamic client registration. For a pre-registered client, configure `oauth.client_id`, an optional `oauth.client_secret`, and `oauth.callback_port` if the provider requires a fixed callback at `http://127.0.0.1:<port>/callback`. OAuth tokens are held in memory for the connection. MCP text output above 32 KiB becomes a preview and a path under `mcp-output`. The same safeguard applies at 256 KiB to other tool text, with full output saved under `tool-output` in the data directory.
 
 Use `job_list`, `job_output`, and `job_kill` to manage background Shell jobs in the current session. Run `agent` with `background: true` to get a task ID for `agent_task`. The control tool supports `status`, `message`, `model`, and `cancel`. Model changes apply at the next step and use the subagent's configured provider. Interactive sessions receive completion notices for background jobs and subagents.

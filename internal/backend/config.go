@@ -6,7 +6,6 @@ import (
 	"fmt"
 
 	"github.com/xiehqing/hiagent-core/internal/agent"
-	mcptools "github.com/xiehqing/hiagent-core/internal/agent/tools/mcp"
 	"github.com/xiehqing/hiagent-core/internal/commands"
 	"github.com/xiehqing/hiagent-core/internal/config"
 	"github.com/xiehqing/hiagent-core/internal/oauth"
@@ -129,14 +128,14 @@ func (b *Backend) EnableDockerMCP(ctx context.Context, workspaceID string) error
 		return err
 	}
 
-	if err := mcptools.InitializeSingle(ctx, config.DockerMCPName, ws.Cfg); err != nil {
-		disableErr := mcptools.DisableSingle(ws.Cfg, config.DockerMCPName)
+	if err := ws.MCP.InitializeSingle(ctx, config.DockerMCPName); err != nil {
+		disableErr := ws.MCP.DisableSingle(config.DockerMCPName)
 		delete(ws.Cfg.Config().MCP, config.DockerMCPName)
 		return fmt.Errorf("failed to start docker MCP: %w", errors.Join(err, disableErr))
 	}
 
 	if err := ws.Cfg.PersistDockerMCPConfig(mcpConfig); err != nil {
-		disableErr := mcptools.DisableSingle(ws.Cfg, config.DockerMCPName)
+		disableErr := ws.MCP.DisableSingle(config.DockerMCPName)
 		delete(ws.Cfg.Config().MCP, config.DockerMCPName)
 		return fmt.Errorf("docker MCP started but failed to persist configuration: %w", errors.Join(err, disableErr))
 	}
@@ -152,7 +151,7 @@ func (b *Backend) DisableDockerMCP(workspaceID string) error {
 		return err
 	}
 
-	if err := mcptools.DisableSingle(ws.Cfg, config.DockerMCPName); err != nil {
+	if err := ws.MCP.DisableSingle(config.DockerMCPName); err != nil {
 		return fmt.Errorf("failed to disable docker MCP: %w", err)
 	}
 
@@ -169,8 +168,7 @@ func (b *Backend) RefreshMCPTools(ctx context.Context, workspaceID, name string)
 	if err != nil {
 		return err
 	}
-	mcptools.RefreshTools(ctx, ws.Cfg, name)
-	return nil
+	return ws.MCP.RefreshTools(ctx, name)
 }
 
 // ReadMCPResource reads a resource from a named MCP server.
@@ -179,7 +177,7 @@ func (b *Backend) ReadMCPResource(ctx context.Context, workspaceID, name, uri st
 	if err != nil {
 		return nil, err
 	}
-	contents, err := mcptools.ReadResource(ctx, ws.Cfg, name, uri)
+	contents, err := ws.MCP.ReadResource(ctx, name, uri)
 	if err != nil {
 		return nil, err
 	}
@@ -201,7 +199,7 @@ func (b *Backend) GetMCPPrompt(workspaceID, clientID, promptID string, args map[
 	if err != nil {
 		return "", err
 	}
-	return commands.GetMCPPrompt(ws.Cfg, clientID, promptID, args)
+	return commands.GetMCPPrompt(ws.MCP, clientID, promptID, args)
 }
 
 // GetWorkingDir returns the working directory for a workspace.

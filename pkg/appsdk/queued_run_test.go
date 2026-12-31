@@ -154,7 +154,7 @@ func TestSubmitMessageWaitsForOwnQueuedTurn(t *testing.T) {
 	require.False(t, coord.IsSessionBusy(sessionID))
 }
 
-func newSDKTestApp(t *testing.T, ctx context.Context, modelURL string) *App {
+func newSDKTestApp(t *testing.T, ctx context.Context, modelURL string, extra ...Option) *App {
 	t.Helper()
 	dir := t.TempDir()
 	conn, err := db.Connect(ctx, dir)
@@ -165,7 +165,8 @@ func newSDKTestApp(t *testing.T, ctx context.Context, modelURL string) *App {
 		"options":{"auto_lsp":false,"disable_auto_summarize":true,"disable_provider_auto_update":true}
 	}`, modelURL+"/v1")})
 	require.NoError(t, err)
-	sdk, err := New(ctx, conn, WithWorkDir(dir), WithSelectedProvider("sdk-test"), WithSelectedModel("test"))
+	opts := []Option{WithWorkDir(dir), WithSelectedProvider("sdk-test"), WithSelectedModel("test")}
+	sdk, err := New(ctx, conn, append(opts, extra...)...)
 	require.NoError(t, err)
 	t.Cleanup(sdk.Shutdown)
 	return sdk

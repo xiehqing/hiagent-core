@@ -14,6 +14,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
+	mcpclient "github.com/xiehqing/hiagent-core/internal/agent/tools/mcp"
 	internalconfig "github.com/xiehqing/hiagent-core/internal/config"
 	internalenv "github.com/xiehqing/hiagent-core/internal/env"
 	"github.com/xiehqing/hiagent-core/internal/home"
@@ -28,15 +29,17 @@ const (
 )
 
 type MCPConfig struct {
-	Command       string            `json:"command,omitempty"`
-	Env           map[string]string `json:"env,omitempty"`
-	Args          []string          `json:"args,omitempty"`
-	Type          MCPType           `json:"type"`
-	URL           string            `json:"url,omitempty"`
-	Disabled      bool              `json:"disabled,omitempty"`
-	DisabledTools []string          `json:"disabled_tools,omitempty"`
-	Timeout       int               `json:"timeout,omitempty"`
-	Headers       map[string]string `json:"headers,omitempty"`
+	Command              string            `json:"command,omitempty"`
+	Env                  map[string]string `json:"env,omitempty"`
+	Args                 []string          `json:"args,omitempty"`
+	Type                 MCPType           `json:"type"`
+	URL                  string            `json:"url,omitempty"`
+	Disabled             bool              `json:"disabled,omitempty"`
+	DisabledTools        []string          `json:"disabled_tools,omitempty"`
+	Timeout              int               `json:"timeout,omitempty"`
+	ToolTimeout          *int              `json:"tool_timeout,omitempty"`
+	DisableStandaloneSSE bool              `json:"disable_standalone_sse,omitempty"`
+	Headers              map[string]string `json:"headers,omitempty"`
 }
 
 type MCPConnectivityResult struct {
@@ -110,9 +113,7 @@ func TestMCPConnectivity(ctx context.Context, cfg MCPConfig) (*MCPConnectivityRe
 	}
 	defer closeMCPSession(session, cancel)
 
-	pingCtx, pingCancel := context.WithTimeout(ctx, mcpTimeout(cfg))
-	defer pingCancel()
-	if err := session.Ping(pingCtx, nil); err != nil {
+	if err := mcpclient.Ping(ctx, session, mcpTimeout(cfg)); err != nil {
 		return nil, fmt.Errorf("sdk.TestMCPConnectivity: ping failed: %w", err)
 	}
 
@@ -435,7 +436,8 @@ func connectMCP(ctx context.Context, cfg MCPConfig) (*gomcp.ClientSession, conte
 		nil,
 	)
 
-	session, err := client.Connect(connectCtx, transport, nil)
+	client.AddSendingMiddleware(mcpclient.RequestLimits("inspection", internalMCPConfig(cfg)))
+	session, err := client.Connect(connectCtx, mcpclient.WithCancellableWrites(transport), nil)
 	if err != nil {
 		cancel()
 		return nil, nil, fmt.Errorf("sdk.MCP: failed to connect: %w", err)
@@ -467,6 +469,9 @@ func createMCPTransport(ctx context.Context, cfg MCPConfig) (gomcp.Transport, er
 		return &gomcp.StreamableClientTransport{
 			Endpoint:   cfg.URL,
 			HTTPClient: httpClient,
+			// One-shot inspections only need POST responses. A standalone GET
+			// can block initialization until the server's first SSE heartbeat.
+			DisableStandaloneSSE: true,
 		}, nil
 	case MCPTypeSSE:
 		return &gomcp.SSEClientTransport{
@@ -496,16 +501,23 @@ func resolveMCPHeaders(headers map[string]string) map[string]string {
 }
 
 func internalMCPConfig(cfg MCPConfig) internalconfig.MCPConfig {
+	var toolTimeout *int
+	if cfg.ToolTimeout != nil {
+		n := *cfg.ToolTimeout
+		toolTimeout = &n
+	}
 	return internalconfig.MCPConfig{
-		Command:       cfg.Command,
-		Env:           cfg.Env,
-		Args:          cfg.Args,
-		Type:          internalconfig.MCPType(cfg.Type),
-		URL:           cfg.URL,
-		Disabled:      cfg.Disabled,
-		DisabledTools: cfg.DisabledTools,
-		Timeout:       cfg.Timeout,
-		Headers:       cfg.Headers,
+		ToolTimeout:          toolTimeout,
+		DisableStandaloneSSE: cfg.DisableStandaloneSSE,
+		Command:              cfg.Command,
+		Env:                  maps.Clone(cfg.Env),
+		Args:                 slices.Clone(cfg.Args),
+		Type:                 internalconfig.MCPType(cfg.Type),
+		URL:                  cfg.URL,
+		Disabled:             cfg.Disabled,
+		DisabledTools:        slices.Clone(cfg.DisabledTools),
+		Timeout:              cfg.Timeout,
+		Headers:              maps.Clone(cfg.Headers),
 	}
 }
 

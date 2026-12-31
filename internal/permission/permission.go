@@ -6,6 +6,9 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
+
+	"golang.org/x/sync/semaphore"
 
 	"github.com/google/uuid"
 	"github.com/xiehqing/hiagent-core/internal/csync"
@@ -90,69 +93,38 @@ type permissionService struct {
 	pendingRequests       *csync.Map[string, chan bool]
 	autoApproveSessions   map[string]bool
 	autoApproveSessionsMu sync.RWMutex
-	skip                  bool
+	skip                  atomic.Bool
 	allowedTools          []string
 
-	// used to make sure we only process one request at a time
-	requestMu       sync.Mutex
-	activeRequest   *PermissionRequest
-	activeRequestMu sync.Mutex
+	// Keep one visible prompt per workspace. Waiting for the slot is cancellable.
+	turns *semaphore.Weighted
 }
 
-func (s *permissionService) GrantPersistent(permission PermissionRequest) {
-	s.notificationBroker.Publish(pubsub.CreatedEvent, PermissionNotification{
-		ToolCallID: permission.ToolCallID,
-		Granted:    true,
-	})
-	respCh, ok := s.pendingRequests.Get(permission.ID)
-	if ok {
-		respCh <- true
-	}
-
-	s.sessionPermissionsMu.Lock()
-	s.sessionPermissions = append(s.sessionPermissions, permission)
-	s.sessionPermissionsMu.Unlock()
-
-	s.activeRequestMu.Lock()
-	if s.activeRequest != nil && s.activeRequest.ID == permission.ID {
-		s.activeRequest = nil
-	}
-	s.activeRequestMu.Unlock()
+func (s *permissionService) GrantPersistent(p PermissionRequest) {
+	s.resolve(p, true, true)
 }
 
-func (s *permissionService) Grant(permission PermissionRequest) {
-	s.notificationBroker.Publish(pubsub.CreatedEvent, PermissionNotification{
-		ToolCallID: permission.ToolCallID,
-		Granted:    true,
-	})
-	respCh, ok := s.pendingRequests.Get(permission.ID)
-	if ok {
-		respCh <- true
-	}
-
-	s.activeRequestMu.Lock()
-	if s.activeRequest != nil && s.activeRequest.ID == permission.ID {
-		s.activeRequest = nil
-	}
-	s.activeRequestMu.Unlock()
+func (s *permissionService) Grant(p PermissionRequest) {
+	s.resolve(p, true, false)
 }
 
-func (s *permissionService) Deny(permission PermissionRequest) {
-	s.notificationBroker.Publish(pubsub.CreatedEvent, PermissionNotification{
-		ToolCallID: permission.ToolCallID,
-		Granted:    false,
-		Denied:     true,
-	})
-	respCh, ok := s.pendingRequests.Get(permission.ID)
-	if ok {
-		respCh <- false
-	}
+func (s *permissionService) Deny(p PermissionRequest) {
+	s.resolve(p, false, false)
+}
 
-	s.activeRequestMu.Lock()
-	if s.activeRequest != nil && s.activeRequest.ID == permission.ID {
-		s.activeRequest = nil
+func (s *permissionService) resolve(p PermissionRequest, granted, persistent bool) {
+	response, ok := s.pendingRequests.Take(p.ID)
+	if !ok {
+		return
 	}
-	s.activeRequestMu.Unlock()
+	// Publish the grant before waking up the next request in line.
+	if persistent {
+		s.sessionPermissionsMu.Lock()
+		s.sessionPermissions = append(s.sessionPermissions, p)
+		s.sessionPermissionsMu.Unlock()
+	}
+	s.notificationBroker.Publish(pubsub.CreatedEvent, PermissionNotification{ToolCallID: p.ToolCallID, Granted: granted, Denied: !granted})
+	response <- granted
 }
 
 func (s *permissionService) Request(ctx context.Context, opts CreatePermissionRequest) (allowed bool, err error) {
@@ -170,7 +142,10 @@ func (s *permissionService) Request(ctx context.Context, opts CreatePermissionRe
 			observer(context.WithoutCancel(ctx), opts, status)
 		}()
 	}
-	if s.skip {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if s.skip.Load() {
 		return true, nil
 	}
 
@@ -196,14 +171,19 @@ func (s *permissionService) Request(ctx context.Context, opts CreatePermissionRe
 	s.notificationBroker.Publish(pubsub.CreatedEvent, PermissionNotification{
 		ToolCallID: opts.ToolCallID,
 	})
-	s.requestMu.Lock()
-	defer s.requestMu.Unlock()
+	if err := s.turns.Acquire(ctx, 1); err != nil {
+		return false, err
+	}
+	defer s.turns.Release(1)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 
 	s.autoApproveSessionsMu.RLock()
 	autoApprove := s.autoApproveSessions[opts.SessionID]
 	s.autoApproveSessionsMu.RUnlock()
 
-	if autoApprove {
+	if autoApprove || s.skip.Load() {
 		s.notificationBroker.Publish(pubsub.CreatedEvent, PermissionNotification{
 			ToolCallID: opts.ToolCallID,
 			Granted:    true,
@@ -248,9 +228,9 @@ func (s *permissionService) Request(ctx context.Context, opts CreatePermissionRe
 	}
 	s.sessionPermissionsMu.RUnlock()
 
-	s.activeRequestMu.Lock()
-	s.activeRequest = &permission
-	s.activeRequestMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 
 	respCh := make(chan bool, 1)
 	s.pendingRequests.Set(permission.ID, respCh)
@@ -278,22 +258,24 @@ func (s *permissionService) SubscribeNotifications(ctx context.Context) <-chan p
 }
 
 func (s *permissionService) SetSkipRequests(skip bool) {
-	s.skip = skip
+	s.skip.Store(skip)
 }
 
 func (s *permissionService) SkipRequests() bool {
-	return s.skip
+	return s.skip.Load()
 }
 
 func NewPermissionService(workingDir string, skip bool, allowedTools []string) Service {
-	return &permissionService{
+	s := &permissionService{
 		Broker:              pubsub.NewBroker[PermissionRequest](),
 		notificationBroker:  pubsub.NewBroker[PermissionNotification](),
 		workingDir:          workingDir,
 		sessionPermissions:  make([]PermissionRequest, 0),
 		autoApproveSessions: make(map[string]bool),
-		skip:                skip,
+		turns:               semaphore.NewWeighted(1),
 		allowedTools:        allowedTools,
 		pendingRequests:     csync.NewMap[string, chan bool](),
 	}
+	s.skip.Store(skip)
+	return s
 }

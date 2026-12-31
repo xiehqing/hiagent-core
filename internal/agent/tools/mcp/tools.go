@@ -5,14 +5,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"iter"
-	"log/slog"
 	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/xiehqing/hiagent-core/internal/config"
-	"github.com/xiehqing/hiagent-core/internal/csync"
 )
 
 type Tool = mcp.Tool
@@ -26,21 +23,14 @@ type ToolResult struct {
 	IsError   bool
 }
 
-var allTools = csync.NewMap[string, []*Tool]()
-
-// Tools returns all available MCP tools.
-func Tools() iter.Seq2[string, []*Tool] {
-	return allTools.Seq2()
-}
-
 // RunTool runs an MCP tool with the given input parameters.
-func RunTool(ctx context.Context, cfg *config.ConfigStore, name, toolName string, input string) (ToolResult, error) {
+func (mgr *Manager) RunTool(ctx context.Context, name, toolName string, input string) (ToolResult, error) {
 	var args map[string]any
 	if err := json.Unmarshal([]byte(input), &args); err != nil {
 		return ToolResult{}, fmt.Errorf("error parsing parameters: %s", err)
 	}
 
-	c, err := getOrRenewClient(ctx, cfg, name)
+	c, err := mgr.getOrRenewClient(ctx, name)
 	if err != nil {
 		return ToolResult{}, err
 	}
@@ -52,6 +42,7 @@ func RunTool(ctx context.Context, cfg *config.ConfigStore, name, toolName string
 		return ToolResult{}, err
 	}
 
+	mgr.retryStale(name, c)
 	var textParts []string
 	var imageData []byte
 	var imageMimeType string
@@ -115,28 +106,6 @@ func RunTool(ctx context.Context, cfg *config.ConfigStore, name, toolName string
 	}, nil
 }
 
-// RefreshTools gets the updated list of tools from the MCP and updates the
-// global state.
-func RefreshTools(ctx context.Context, cfg *config.ConfigStore, name string) {
-	session, ok := sessions.Get(name)
-	if !ok {
-		slog.Warn("Refresh tools: no session", "name", name)
-		return
-	}
-
-	tools, err := getTools(ctx, session)
-	if err != nil {
-		updateState(name, StateError, err, nil, Counts{})
-		return
-	}
-
-	toolCount := updateTools(cfg, name, tools)
-
-	prev, _ := states.Get(name)
-	prev.Counts.Tools = toolCount
-	updateState(name, StateConnected, nil, session, prev.Counts)
-}
-
 func getTools(ctx context.Context, session *ClientSession) ([]*Tool, error) {
 	// Always call ListTools to get the actual available tools.
 	// The InitializeResult Capabilities.Tools field may be an empty object {},
@@ -148,20 +117,9 @@ func getTools(ctx context.Context, session *ClientSession) ([]*Tool, error) {
 	return result.Tools, nil
 }
 
-func updateTools(cfg *config.ConfigStore, name string, tools []*Tool) int {
-	tools = filterDisabledTools(cfg, name, tools)
-	if len(tools) == 0 {
-		allTools.Del(name)
-		return 0
-	}
-	allTools.Set(name, tools)
-	return len(tools)
-}
-
 // filterDisabledTools removes tools that are disabled via config.
-func filterDisabledTools(cfg *config.ConfigStore, mcpName string, tools []*Tool) []*Tool {
-	mcpCfg, ok := cfg.Config().MCP[mcpName]
-	if !ok || len(mcpCfg.DisabledTools) == 0 {
+func filterDisabledTools(mcpCfg config.MCPConfig, tools []*Tool) []*Tool {
+	if len(mcpCfg.DisabledTools) == 0 {
 		return tools
 	}
 

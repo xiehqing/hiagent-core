@@ -22,6 +22,7 @@ var hiagentInfoDescription []byte
 type HiagentInfoParams struct{}
 
 func NewHiagentInfoTool(
+	manager *mcp.Manager,
 	cfg *config.ConfigStore,
 	lspManager *lsp.Manager,
 	allSkills []*skills.Skill,
@@ -32,11 +33,11 @@ func NewHiagentInfoTool(
 		HiagentInfoToolName,
 		string(hiagentInfoDescription),
 		func(ctx context.Context, _ HiagentInfoParams, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
-			return fantasy.NewTextResponse(buildHiagentInfo(cfg, lspManager, allSkills, activeSkills, skillTracker)), nil
+			return fantasy.NewTextResponse(buildHiagentInfo(manager.GetStates(), cfg, lspManager, allSkills, activeSkills, skillTracker)), nil
 		})
 }
 
-func buildHiagentInfo(cfg *config.ConfigStore, lspManager *lsp.Manager, allSkills []*skills.Skill, activeSkills []*skills.Skill, skillTracker *skills.Tracker) string {
+func buildHiagentInfo(states map[string]mcp.ClientInfo, cfg *config.ConfigStore, lspManager *lsp.Manager, allSkills []*skills.Skill, activeSkills []*skills.Skill, skillTracker *skills.Tracker) string {
 	var b strings.Builder
 
 	writeConfigFiles(&b, cfg)
@@ -44,7 +45,7 @@ func buildHiagentInfo(cfg *config.ConfigStore, lspManager *lsp.Manager, allSkill
 	writeModels(&b, cfg)
 	writeProviders(&b, cfg)
 	writeLSP(&b, lspManager, cfg)
-	writeMCP(&b, mcp.GetStates(), cfg)
+	writeMCP(&b, states, cfg)
 	writeSkills(&b, allSkills, activeSkills, skillTracker, cfg)
 	writeHooks(&b, cfg)
 	writePermissions(&b, cfg)

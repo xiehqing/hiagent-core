@@ -97,16 +97,26 @@ func (b *Backend) LSPStopAll(ctx context.Context, workspaceID string) error {
 }
 
 // MCPGetStates returns the current state of all MCP clients.
-func (b *Backend) MCPGetStates(_ string) map[string]mcptools.ClientInfo {
-	return mcptools.GetStates()
+func (b *Backend) MCPGetStates(id string) (map[string]mcptools.ClientInfo, error) {
+	ws, err := b.GetWorkspace(id)
+	if err != nil {
+		return nil, err
+	}
+	return ws.MCP.GetStates(), nil
 }
 
-// MCPRefreshPrompts refreshes prompts for a named MCP client.
-func (b *Backend) MCPRefreshPrompts(ctx context.Context, _ string, name string) {
-	mcptools.RefreshPrompts(ctx, name)
+func (b *Backend) MCPRefreshPrompts(ctx context.Context, id, name string) error {
+	ws, err := b.GetWorkspace(id)
+	if err != nil {
+		return err
+	}
+	return ws.MCP.RefreshPrompts(ctx, name)
 }
 
-// MCPRefreshResources refreshes resources for a named MCP client.
-func (b *Backend) MCPRefreshResources(ctx context.Context, _ string, name string) {
-	mcptools.RefreshResources(ctx, name)
+func (b *Backend) MCPRefreshResources(ctx context.Context, id, name string) error {
+	ws, err := b.GetWorkspace(id)
+	if err != nil {
+		return err
+	}
+	return ws.MCP.RefreshResources(ctx, name)
 }

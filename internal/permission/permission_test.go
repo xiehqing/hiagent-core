@@ -1,8 +1,10 @@
 package permission
 
 import (
+	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -326,4 +328,66 @@ func TestPermissionService_SequentialProperties(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, result, "Repeated request should be auto-approved due to persistent permission")
 	})
+}
+
+func TestQueuedRequestCancelsWithoutWaitingForActivePrompt(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	s := NewPermissionService(t.TempDir(), false, nil)
+	requests := s.Subscribe(ctx)
+	notices := s.SubscribeNotifications(ctx)
+	run := func(ctx context.Context, id string) <-chan error {
+		result := make(chan error, 1)
+		go func() {
+			_, err := s.Request(ctx, CreatePermissionRequest{SessionID: "session", ToolName: "edit", ToolCallID: id})
+			result <- err
+		}()
+		return result
+	}
+	first := run(ctx, "first")
+	active := <-requests
+	require.Equal(t, "first", active.Payload.ToolCallID)
+	queuedCtx, cancelQueued := context.WithCancel(ctx)
+	defer cancelQueued()
+	queued := run(queuedCtx, "queued")
+	for n := range notices {
+		if n.Payload.ToolCallID == "queued" {
+			break
+		}
+	}
+	cancelQueued()
+	select {
+	case err := <-queued:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-ctx.Done():
+		t.Fatal("queued request remained behind the active prompt")
+	}
+	s.Grant(active.Payload)
+	require.NoError(t, <-first)
+	last := run(ctx, "last")
+	next := <-requests
+	require.Equal(t, "last", next.Payload.ToolCallID)
+	s.Deny(next.Payload)
+	require.NoError(t, <-last)
+}
+
+func TestLateGrantDoesNotApproveNextRequest(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	s := NewPermissionService(t.TempDir(), false, nil)
+	requests := s.Subscribe(ctx)
+	opts := CreatePermissionRequest{SessionID: "s", ToolName: "edit", ToolCallID: "old"}
+	old, stop := context.WithCancel(ctx)
+	result := make(chan error, 1)
+	go func() { _, err := s.Request(old, opts); result <- err }()
+	event := <-requests
+	stop()
+	require.ErrorIs(t, <-result, context.Canceled)
+	s.GrantPersistent(event.Payload)
+	opts.ToolCallID = "new"
+	go func() { _, err := s.Request(ctx, opts); result <- err }()
+	next := <-requests
+	require.Equal(t, "new", next.Payload.ToolCallID)
+	s.Deny(next.Payload)
+	require.NoError(t, <-result)
 }

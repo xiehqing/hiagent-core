@@ -301,23 +301,23 @@ func (w *AppWorkspace) InitializePrompt() (string, error) {
 // -- MCP operations --
 
 func (w *AppWorkspace) MCPGetStates() map[string]mcptools.ClientInfo {
-	return mcptools.GetStates()
+	return w.app.MCP.GetStates()
 }
 
 func (w *AppWorkspace) MCPRefreshPrompts(ctx context.Context, name string) {
-	mcptools.RefreshPrompts(ctx, name)
+	w.app.MCP.RefreshPrompts(ctx, name)
 }
 
 func (w *AppWorkspace) MCPRefreshResources(ctx context.Context, name string) {
-	mcptools.RefreshResources(ctx, name)
+	w.app.MCP.RefreshResources(ctx, name)
 }
 
 func (w *AppWorkspace) RefreshMCPTools(ctx context.Context, name string) {
-	mcptools.RefreshTools(ctx, w.store, name)
+	w.app.MCP.RefreshTools(ctx, name)
 }
 
 func (w *AppWorkspace) ReadMCPResource(ctx context.Context, name, uri string) ([]MCPResourceContents, error) {
-	contents, err := mcptools.ReadResource(ctx, w.store, name, uri)
+	contents, err := w.app.MCP.ReadResource(ctx, name, uri)
 	if err != nil {
 		return nil, err
 	}
@@ -334,7 +334,7 @@ func (w *AppWorkspace) ReadMCPResource(ctx context.Context, name, uri string) ([
 }
 
 func (w *AppWorkspace) GetMCPPrompt(clientID, promptID string, args map[string]string) (string, error) {
-	return commands.GetMCPPrompt(w.store, clientID, promptID, args)
+	return commands.GetMCPPrompt(w.app.MCP, clientID, promptID, args)
 }
 
 func (w *AppWorkspace) EnableDockerMCP(ctx context.Context) error {
@@ -343,14 +343,14 @@ func (w *AppWorkspace) EnableDockerMCP(ctx context.Context) error {
 		return err
 	}
 
-	if err := mcptools.InitializeSingle(ctx, config.DockerMCPName, w.store); err != nil {
-		disableErr := mcptools.DisableSingle(w.store, config.DockerMCPName)
+	if err := w.app.MCP.InitializeSingle(ctx, config.DockerMCPName); err != nil {
+		disableErr := w.app.MCP.DisableSingle(config.DockerMCPName)
 		delete(w.store.Config().MCP, config.DockerMCPName)
 		return fmt.Errorf("failed to start docker MCP: %w", errors.Join(err, disableErr))
 	}
 
 	if err := w.store.PersistDockerMCPConfig(mcpConfig); err != nil {
-		disableErr := mcptools.DisableSingle(w.store, config.DockerMCPName)
+		disableErr := w.app.MCP.DisableSingle(config.DockerMCPName)
 		delete(w.store.Config().MCP, config.DockerMCPName)
 		return fmt.Errorf("docker MCP started but failed to persist configuration: %w", errors.Join(err, disableErr))
 	}
@@ -359,7 +359,7 @@ func (w *AppWorkspace) EnableDockerMCP(ctx context.Context) error {
 }
 
 func (w *AppWorkspace) DisableDockerMCP() error {
-	if err := mcptools.DisableSingle(w.store, config.DockerMCPName); err != nil {
+	if err := w.app.MCP.DisableSingle(config.DockerMCPName); err != nil {
 		return fmt.Errorf("failed to disable docker MCP: %w", err)
 	}
 	return w.store.DisableDockerMCP()

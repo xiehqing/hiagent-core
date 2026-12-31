@@ -168,14 +168,16 @@ const (
 )
 
 type MCPConfig struct {
-	Command       string            `json:"command,omitempty" jsonschema:"description=Command to execute for stdio MCP servers,example=npx"`
-	Env           map[string]string `json:"env,omitempty" jsonschema:"description=Environment variables to set for the MCP server"`
-	Args          []string          `json:"args,omitempty" jsonschema:"description=Arguments to pass to the MCP server command"`
-	Type          MCPType           `json:"type" jsonschema:"required,description=Type of MCP connection,enum=stdio,enum=sse,enum=http,default=stdio"`
-	URL           string            `json:"url,omitempty" jsonschema:"description=URL for HTTP or SSE MCP servers,format=uri,example=http://localhost:3000/mcp"`
-	Disabled      bool              `json:"disabled,omitempty" jsonschema:"description=Whether this MCP server is disabled,default=false"`
-	DisabledTools []string          `json:"disabled_tools,omitempty" jsonschema:"description=List of tools from this MCP server to disable,example=get-library-doc"`
-	Timeout       int               `json:"timeout,omitempty" jsonschema:"description=Timeout in seconds for MCP server connections,default=45,example=30,example=60,example=120"`
+	Command              string            `json:"command,omitempty" jsonschema:"description=Command to execute for stdio MCP servers,example=npx"`
+	Env                  map[string]string `json:"env,omitempty" jsonschema:"description=Environment variables to set for the MCP server"`
+	Args                 []string          `json:"args,omitempty" jsonschema:"description=Arguments to pass to the MCP server command"`
+	Type                 MCPType           `json:"type" jsonschema:"required,description=Type of MCP connection,enum=stdio,enum=sse,enum=http,default=stdio"`
+	URL                  string            `json:"url,omitempty" jsonschema:"description=URL for HTTP or SSE MCP servers,format=uri,example=http://localhost:3000/mcp"`
+	Disabled             bool              `json:"disabled,omitempty" jsonschema:"description=Whether this MCP server is disabled,default=false"`
+	DisabledTools        []string          `json:"disabled_tools,omitempty" jsonschema:"description=List of tools from this MCP server to disable,example=get-library-doc"`
+	Timeout              int               `json:"timeout,omitempty" jsonschema:"description=Timeout in seconds for MCP server connections,default=45,example=30,example=60,example=120"`
+	ToolTimeout          *int              `json:"tool_timeout,omitempty" jsonschema:"description=Seconds per MCP tool call or resource or prompt read. Nonpositive disables the limit.,default=600"`
+	DisableStandaloneSSE bool              `json:"disable_standalone_sse,omitempty" jsonschema:"description=Skip the independent server notification stream for Streamable HTTP,default=false"`
 
 	// TODO: maybe make it possible to get the value from the env
 	Headers map[string]string `json:"headers,omitempty" jsonschema:"description=HTTP headers for HTTP/SSE MCP servers"`
@@ -218,6 +220,16 @@ func (m MCPConfig) ConnectionTimeout() time.Duration {
 		return 2 * time.Minute
 	}
 	return 45 * time.Second
+}
+
+// GetToolTimeout bounds one tools/call, prompts/get or resources/read.
+// A missing limit uses the default. An explicit nonpositive value opts out.
+func (m MCPConfig) GetToolTimeout() time.Duration {
+	if m.ToolTimeout == nil {
+		return 10 * time.Minute
+	}
+	const maxSeconds = (1<<63 - 1) / int64(time.Second)
+	return time.Duration(min(max(int64(*m.ToolTimeout), 0), maxSeconds)) * time.Second
 }
 
 // ApplyMCPHeaders identifies the client to gateways while respecting custom headers.

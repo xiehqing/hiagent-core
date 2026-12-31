@@ -141,7 +141,7 @@ func (c *Completions) KeyMap() KeyMap {
 }
 
 // Open opens the completions with file items from the filesystem.
-func (c *Completions) Open(depth, limit int) tea.Cmd {
+func (c *Completions) Open(depth, limit int, states map[string]mcp.ClientInfo) tea.Cmd {
 	return func() tea.Msg {
 		var msg CompletionItemsLoadedMsg
 		var wg sync.WaitGroup
@@ -149,7 +149,7 @@ func (c *Completions) Open(depth, limit int) tea.Cmd {
 			msg.Files = loadFiles(depth, limit)
 		})
 		wg.Go(func() {
-			msg.Resources = loadMCPResources()
+			msg.Resources = loadMCPResources(states)
 		})
 		wg.Wait()
 		return msg
@@ -416,10 +416,10 @@ func loadFiles(depth, limit int) []FileCompletionValue {
 	return result
 }
 
-func loadMCPResources() []ResourceCompletionValue {
+func loadMCPResources(states map[string]mcp.ClientInfo) []ResourceCompletionValue {
 	var resources []ResourceCompletionValue
-	for mcpName, mcpResources := range mcp.Resources() {
-		for _, r := range mcpResources {
+	for mcpName, info := range states {
+		for _, r := range info.Resources {
 			resources = append(resources, ResourceCompletionValue{
 				MCPName:  mcpName,
 				URI:      r.URI,

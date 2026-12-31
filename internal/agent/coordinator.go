@@ -24,6 +24,7 @@ import (
 	"github.com/xiehqing/hiagent-core/internal/agent/notify"
 	"github.com/xiehqing/hiagent-core/internal/agent/prompt"
 	"github.com/xiehqing/hiagent-core/internal/agent/tools"
+	"github.com/xiehqing/hiagent-core/internal/agent/tools/mcp"
 	"github.com/xiehqing/hiagent-core/internal/config"
 	"github.com/xiehqing/hiagent-core/internal/event"
 	"github.com/xiehqing/hiagent-core/internal/filetracker"
@@ -83,6 +84,7 @@ type Coordinator interface {
 }
 
 type coordinator struct {
+	mcp                    *mcp.Manager
 	cfg                    *config.ConfigStore
 	sessions               session.Service
 	messages               message.Service
@@ -113,6 +115,7 @@ type coordinator struct {
 
 func NewCoordinator(
 	ctx context.Context,
+	manager *mcp.Manager,
 	cfg *config.ConfigStore,
 	additionalSystemPrompt string,
 	sessions session.Service,
@@ -132,6 +135,7 @@ func NewCoordinator(
 	skillTracker := skills.NewTracker(activeSkills)
 
 	c := &coordinator{
+		mcp:                    manager,
 		cfg:                    cfg,
 		sessions:               sessions,
 		messages:               messages,
@@ -455,6 +459,7 @@ func (c *coordinator) buildAgent(ctx context.Context, prompt *prompt.Prompt, age
 
 	largeProviderCfg, _ := c.cfg.Config().Providers.Get(large.ModelCfg.Provider)
 	result := NewSessionAgent(SessionAgentOptions{
+		MCP:                  c.mcp,
 		LargeModel:           large,
 		SmallModel:           small,
 		SystemPromptPrefix:   largeProviderCfg.SystemPromptPrefix,
@@ -517,7 +522,7 @@ func (c *coordinator) buildTools(ctx context.Context, agent config.Agent, isSubA
 
 	allTools = append(allTools,
 		tools.NewBashTool(c.permissions, c.cfg.WorkingDir(), c.cfg.Config().Options.Attribution, modelName),
-		tools.NewHiagentInfoTool(c.cfg, c.lspManager, c.allSkills, c.activeSkills, c.skillTracker),
+		tools.NewHiagentInfoTool(c.mcp, c.cfg, c.lspManager, c.allSkills, c.activeSkills, c.skillTracker),
 		tools.NewHiagentLogsTool(logFile),
 		tools.NewJobOutputTool(),
 		tools.NewJobKillTool(),
@@ -543,8 +548,8 @@ func (c *coordinator) buildTools(ctx context.Context, agent config.Agent, isSubA
 	if len(c.cfg.Config().MCP) > 0 {
 		allTools = append(
 			allTools,
-			tools.NewListMCPResourcesTool(c.cfg, c.permissions),
-			tools.NewReadMCPResourceTool(c.cfg, c.permissions),
+			tools.NewListMCPResourcesTool(c.mcp, c.cfg, c.permissions),
+			tools.NewReadMCPResourceTool(c.mcp, c.cfg, c.permissions),
 		)
 	}
 
@@ -555,7 +560,7 @@ func (c *coordinator) buildTools(ctx context.Context, agent config.Agent, isSubA
 		}
 	}
 
-	for _, tool := range tools.GetMCPTools(c.permissions, c.cfg, c.cfg.WorkingDir()) {
+	for _, tool := range tools.GetMCPTools(c.mcp, c.permissions, c.cfg, c.cfg.WorkingDir()) {
 		if agent.AllowedMCP == nil {
 			// No MCP restrictions
 			filteredTools = append(filteredTools, tool)

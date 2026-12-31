@@ -11,14 +11,11 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/xiehqing/hiagent-core/internal/config"
-	"github.com/xiehqing/hiagent-core/internal/csync"
 	"github.com/xiehqing/hiagent-core/internal/home"
-	"github.com/xiehqing/hiagent-core/internal/permission"
 	"github.com/xiehqing/hiagent-core/internal/pubsub"
 	"github.com/xiehqing/hiagent-core/internal/version"
 )
@@ -49,14 +46,6 @@ func (s *ClientSession) Close() error {
 	s.cancel()
 	return s.ClientSession.Close()
 }
-
-var (
-	sessions = csync.NewMap[string, *ClientSession]()
-	states   = csync.NewMap[string, ClientInfo]()
-	broker   = pubsub.NewBroker[Event]()
-	initOnce sync.Once
-	initDone = make(chan struct{})
-)
 
 // State represents the current state of an MCP client
 type State int
@@ -117,249 +106,30 @@ type ClientInfo struct {
 	Client      *ClientSession
 	Counts      Counts
 	ConnectedAt time.Time
+	Prompts     []*Prompt
+	Resources   []*Resource
 }
 
-// SubscribeEvents returns a channel for MCP events
-func SubscribeEvents(ctx context.Context) <-chan pubsub.Event[Event] {
-	return broker.Subscribe(ctx)
-}
-
-// GetStates returns the current state of all MCP clients
-func GetStates() map[string]ClientInfo {
-	return states.Copy()
-}
-
-// GetState returns the state of a specific MCP client
-func GetState(name string) (ClientInfo, bool) {
-	return states.Get(name)
-}
-
-// Close closes all MCP clients. This should be called during application shutdown.
-func Close(ctx context.Context) error {
-	var wg sync.WaitGroup
-	for name, session := range sessions.Seq2() {
-		wg.Go(func() {
-			done := make(chan error, 1)
-			go func() {
-				done <- session.Close()
-			}()
-			select {
-			case err := <-done:
-				if err != nil &&
-					!errors.Is(err, io.EOF) &&
-					!errors.Is(err, context.Canceled) &&
-					err.Error() != "signal: killed" {
-					slog.Warn("Failed to shutdown MCP client", "name", name, "error", err)
-				}
-			case <-ctx.Done():
-			}
-		})
-	}
-	wg.Wait()
-	broker.Shutdown()
-	return nil
-}
-
-// Initialize initializes MCP clients based on the provided configuration.
-func Initialize(ctx context.Context, permissions permission.Service, cfg *config.ConfigStore) {
-	slog.Info("Initializing MCP clients")
-	var wg sync.WaitGroup
-	// Initialize states for all configured MCPs
-	for name, m := range cfg.Config().MCP {
-		if m.Disabled {
-			updateState(name, StateDisabled, nil, nil, Counts{})
-			slog.Debug("Skipping disabled MCP", "name", name)
-			continue
-		}
-
-		// Set initial starting state
-		wg.Add(1)
-		go func(name string, m config.MCPConfig) {
-			defer func() {
-				wg.Done()
-				if r := recover(); r != nil {
-					var err error
-					switch v := r.(type) {
-					case error:
-						err = v
-					case string:
-						err = fmt.Errorf("panic: %s", v)
-					default:
-						err = fmt.Errorf("panic: %v", v)
-					}
-					updateState(name, StateError, err, nil, Counts{})
-					slog.Error("Panic in MCP client initialization", "error", err, "name", name)
-				}
-			}()
-
-			if err := initClient(ctx, cfg, name, m, cfg.Resolver()); err != nil {
-				slog.Debug("Failed to initialize MCP client", "name", name, "error", err)
-			}
-		}(name, m)
-	}
-	wg.Wait()
-	initOnce.Do(func() { close(initDone) })
-}
-
-// WaitForInit blocks until MCP initialization is complete.
-// If Initialize was never called, this returns immediately.
-func WaitForInit(ctx context.Context) error {
-	select {
-	case <-initDone:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-// InitializeSingle initializes a single MCP client by name.
-func InitializeSingle(ctx context.Context, name string, cfg *config.ConfigStore) error {
-	m, exists := cfg.Config().MCP[name]
-	if !exists {
-		return fmt.Errorf("mcp '%s' not found in configuration", name)
-	}
-
-	if m.Disabled {
-		updateState(name, StateDisabled, nil, nil, Counts{})
-		slog.Debug("Skipping disabled MCP", "name", name)
-		return nil
-	}
-
-	return initClient(ctx, cfg, name, m, cfg.Resolver())
-}
-
-// initClient initializes a single MCP client with the given configuration.
-func initClient(ctx context.Context, cfg *config.ConfigStore, name string, m config.MCPConfig, resolver config.VariableResolver) error {
-	// Set initial starting state.
-	updateState(name, StateStarting, nil, nil, Counts{})
-
-	// createSession handles its own timeout internally.
-	session, err := createSession(ctx, name, m, resolver)
-	if err != nil {
-		return err
-	}
-
-	tools, err := getTools(ctx, session)
-	if err != nil {
-		slog.Error("Error listing tools", "error", err)
-		updateState(name, StateError, err, nil, Counts{})
-		session.Close()
-		return err
-	}
-
-	prompts, err := getPrompts(ctx, session)
-	if err != nil {
-		slog.Error("Error listing prompts", "error", err)
-		updateState(name, StateError, err, nil, Counts{})
-		session.Close()
-		return err
-	}
-
-	toolCount := updateTools(cfg, name, tools)
-	updatePrompts(name, prompts)
-	sessions.Set(name, session)
-
-	updateState(name, StateConnected, nil, session, Counts{
-		Tools:   toolCount,
-		Prompts: len(prompts),
-	})
-
-	return nil
-}
-
-// DisableSingle disables and closes a single MCP client by name.
-func DisableSingle(cfg *config.ConfigStore, name string) error {
-	session, ok := sessions.Get(name)
-	if ok {
-		if err := session.Close(); err != nil &&
-			!errors.Is(err, io.EOF) &&
-			!errors.Is(err, context.Canceled) &&
-			err.Error() != "signal: killed" {
-			slog.Warn("Error closing MCP session", "name", name, "error", err)
-		}
-		sessions.Del(name)
-	}
-
-	// Clear tools and prompts for this MCP.
-	updateTools(cfg, name, nil)
-	updatePrompts(name, nil)
-
-	// Update state to disabled.
-	updateState(name, StateDisabled, nil, nil, Counts{})
-
-	slog.Info("Disabled mcp client", "name", name)
-	return nil
-}
-
-func getOrRenewClient(ctx context.Context, cfg *config.ConfigStore, name string) (*ClientSession, error) {
-	sess, ok := sessions.Get(name)
-	if !ok {
-		return nil, fmt.Errorf("mcp '%s' not available", name)
-	}
-
-	m := cfg.Config().MCP[name]
-	state, _ := states.Get(name)
-
+func (mgr *Manager) createSession(ctx context.Context, s *server) (*ClientSession, error) {
+	name, m := s.name, s.config
 	timeout := m.ConnectionTimeout()
-	pingCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	err := sess.Ping(pingCtx, nil)
-	if err == nil {
-		return sess, nil
-	}
-	updateState(name, StateError, maybeTimeoutErr(err, timeout), nil, state.Counts)
-
-	sess, err = createSession(ctx, name, m, cfg.Resolver())
-	if err != nil {
-		return nil, err
-	}
-
-	updateState(name, StateConnected, nil, sess, state.Counts)
-	sessions.Set(name, sess)
-	return sess, nil
-}
-
-// updateState updates the state of an MCP client and publishes an event
-func updateState(name string, state State, err error, client *ClientSession, counts Counts) {
-	info := ClientInfo{
-		Name:   name,
-		State:  state,
-		Error:  err,
-		Client: client,
-		Counts: counts,
-	}
-	switch state {
-	case StateConnected:
-		info.ConnectedAt = time.Now()
-	case StateError:
-		sessions.Del(name)
-	}
-	states.Set(name, info)
-
-	// Publish state change event
-	broker.Publish(pubsub.UpdatedEvent, Event{
-		Type:   EventStateChanged,
-		Name:   name,
-		State:  state,
-		Error:  err,
-		Counts: counts,
-	})
-}
-
-func createSession(ctx context.Context, name string, m config.MCPConfig, resolver config.VariableResolver) (*ClientSession, error) {
-	timeout := m.ConnectionTimeout()
-	mcpCtx, cancel := context.WithCancel(ctx)
+	mcpCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, cancel)
+	defer stop()
 	cancelTimer := time.AfterFunc(timeout, cancel)
-
-	transport, err := createTransport(mcpCtx, m, resolver)
+	defer cancelTimer.Stop()
+	transport, err := createTransport(mcpCtx, m, mgr.cfg.Resolver())
 	if err != nil {
-		updateState(name, StateError, err, nil, Counts{})
-		slog.Error("Error creating MCP client", "error", err, "name", name)
 		cancel()
-		cancelTimer.Stop()
 		return nil, err
 	}
-
+	// Keep a reference to the unwrapped transport for stdio diagnostics.
+	wire := WithCancellableWrites(transport)
+	notify := func(kind EventType) {
+		if mcpCtx.Err() == nil {
+			mgr.broker.Publish(pubsub.UpdatedEvent, Event{Type: kind, Name: name})
+		}
+	}
 	client := mcp.NewClient(
 		&mcp.Implementation{
 			Name:    "hiagent",
@@ -368,22 +138,13 @@ func createSession(ctx context.Context, name string, m config.MCPConfig, resolve
 		},
 		&mcp.ClientOptions{
 			ToolListChangedHandler: func(context.Context, *mcp.ToolListChangedRequest) {
-				broker.Publish(pubsub.UpdatedEvent, Event{
-					Type: EventToolsListChanged,
-					Name: name,
-				})
+				notify(EventToolsListChanged)
 			},
 			PromptListChangedHandler: func(context.Context, *mcp.PromptListChangedRequest) {
-				broker.Publish(pubsub.UpdatedEvent, Event{
-					Type: EventPromptsListChanged,
-					Name: name,
-				})
+				notify(EventPromptsListChanged)
 			},
 			ResourceListChangedHandler: func(context.Context, *mcp.ResourceListChangedRequest) {
-				broker.Publish(pubsub.UpdatedEvent, Event{
-					Type: EventResourcesListChanged,
-					Name: name,
-				})
+				notify(EventResourcesListChanged)
 			},
 			LoggingMessageHandler: func(ctx context.Context, req *mcp.LoggingMessageRequest) {
 				level := parseLevel(req.Params.Level)
@@ -392,18 +153,23 @@ func createSession(ctx context.Context, name string, m config.MCPConfig, resolve
 		},
 	)
 
-	session, err := client.Connect(mcpCtx, transport, nil)
+	client.AddSendingMiddleware(RequestLimits(name, m))
+	session, err := client.Connect(mcpCtx, wire, nil)
 	if err != nil {
-		err = maybeStdioErr(err, transport)
-		updateState(name, StateError, maybeTimeoutErr(err, timeout), nil, Counts{})
-		slog.Error("MCP client failed to initialize", "error", err, "name", name)
 		cancel()
-		cancelTimer.Stop()
-		return nil, err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, maybeTimeoutErr(maybeStdioErr(err, transport), timeout)
 	}
-
-	cancelTimer.Stop()
-	slog.Debug("MCP client initialized", "name", name)
+	if !cancelTimer.Stop() || ctx.Err() != nil {
+		cancel()
+		_ = session.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("MCP server %q initialization: %w", name, context.DeadlineExceeded)
+	}
 	return &ClientSession{session, cancel}, nil
 }
 
@@ -430,7 +196,7 @@ func maybeStdioErr(err error, transport mcp.Transport) error {
 
 func maybeTimeoutErr(err error, timeout time.Duration) error {
 	if errors.Is(err, context.Canceled) {
-		return fmt.Errorf("timed out after %s", timeout)
+		return fmt.Errorf("timed out after %s: %w", timeout, context.DeadlineExceeded)
 	}
 	return err
 }
@@ -465,8 +231,9 @@ func createTransport(ctx context.Context, m config.MCPConfig, resolver config.Va
 			}, nil
 		}
 		return &mcp.StreamableClientTransport{
-			Endpoint:   m.URL,
-			HTTPClient: client,
+			DisableStandaloneSSE: m.DisableStandaloneSSE,
+			Endpoint:             m.URL,
+			HTTPClient:           client,
 		}, nil
 	default:
 		return nil, fmt.Errorf("unsupported mcp type: %s", m.Type)

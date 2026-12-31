@@ -63,6 +63,7 @@ type App struct {
 	AgentCoordinator agent.Coordinator
 
 	LSPManager *lsp.Manager
+	MCP        *mcp.Manager
 
 	config         *config.ConfigStore
 	runtimeOptions RuntimeOptions
@@ -119,6 +120,7 @@ func NewWithOptions(ctx context.Context, conn *sql.DB, store *config.ConfigStore
 		Permissions: permission.NewPermissionService(store.WorkingDir(), skipPermissionsRequests, allowedTools),
 		FileTracker: filetracker.NewService(q),
 		LSPManager:  lsp.NewManager(store),
+		MCP:         mcp.NewManager(store),
 
 		globalCtx: ctx,
 
@@ -149,13 +151,13 @@ func NewWithOptions(ctx context.Context, conn *sql.DB, store *config.ConfigStore
 	// Check for updates in the background.
 	go app.checkForUpdates(ctx)
 
-	go mcp.Initialize(ctx, app.Permissions, store)
+	app.MCP.Start(ctx)
 
 	// cleanup database upon app shutdown
 	app.cleanupFuncs = append(
 		app.cleanupFuncs,
 		func(context.Context) error { return conn.Close() },
-		func(ctx context.Context) error { return mcp.Close(ctx) },
+		func(ctx context.Context) error { return app.MCP.Close(ctx) },
 	)
 
 	// TODO: remove the concept of agent config, most likely.
@@ -305,7 +307,7 @@ func (app *App) RunNonInteractive(ctx context.Context, output io.Writer, prompt,
 	}
 
 	// Wait for MCP initialization to complete before reading MCP tools.
-	if err := mcp.WaitForInit(ctx); err != nil {
+	if err := app.MCP.WaitForInit(ctx); err != nil {
 		return fmt.Errorf("failed to wait for MCP initialization: %w", err)
 	}
 
@@ -521,7 +523,7 @@ func (app *App) setupEvents() {
 	setupSubscriber(ctx, app.serviceEventsWG, "permissions-notifications", app.Permissions.SubscribeNotifications, app.events)
 	setupSubscriber(ctx, app.serviceEventsWG, "history", app.History.Subscribe, app.events)
 	setupSubscriber(ctx, app.serviceEventsWG, "agent-notifications", app.agentNotifications.Subscribe, app.events)
-	setupSubscriber(ctx, app.serviceEventsWG, "mcp", mcp.SubscribeEvents, app.events)
+	setupSubscriber(ctx, app.serviceEventsWG, "mcp", app.MCP.SubscribeEvents, app.events)
 	setupSubscriber(ctx, app.serviceEventsWG, "lsp", SubscribeLSPEvents, app.events)
 	setupSubscriber(ctx, app.serviceEventsWG, "skills", skills.SubscribeEvents, app.events)
 	cleanupFunc := func(context.Context) error {
@@ -569,6 +571,7 @@ func (app *App) InitCoderAgentWithSystemPrompt(ctx context.Context, additionalSy
 	}
 	coordinator, err := agent.NewCoordinator(
 		ctx,
+		app.MCP,
 		app.config,
 		additionalSystemPrompt,
 		app.Sessions,

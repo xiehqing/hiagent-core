@@ -121,6 +121,44 @@ go run . server --host tcp://127.0.0.1:8080
 
 仓库中的 `internal/config` 也在逐步收敛到 DB 驱动的配置存储模型。
 
+### MCP 连接和调用超时
+
+每个 App 独立管理 MCP 连接、工具列表、提示词、资源和通知。不同工作区可以使用同名服务。下例适用于只需请求和响应的 Streamable HTTP 服务。
+
+```json
+{
+  "mcp": {
+    "catalog": {
+      "type": "http",
+      "url": "https://example.com/mcp",
+      "timeout": 45,
+      "tool_timeout": 120,
+      "disable_standalone_sse": true
+    }
+  }
+}
+```
+
+- `disable_standalone_sse` 默认是 `false`。设为 `true` 后，Agent 省去独立的 GET 通知流。POST 返回的 SSE 流仍可用。依赖服务端主动推送工具列表变化的服务应保留默认设置。传统 `sse` 和 `stdio` 连接忽略此选项。
+- `timeout` 以秒为单位，分别限制连接与每次列表请求。默认 45 秒，启用 OAuth 时默认 120 秒。探活最多等待 10 秒。
+- `tool_timeout` 单独限制工具执行、读取资源和获取提示词，单位为秒。未设置时默认 600 秒，显式设为 0 或负数可关闭该限制。调用方更短的截止时间优先。
+- 列表超时后会保留上次成功的结果并退避重试。成功调用工具、读取资源或获取提示词也会触发待重试的列表刷新。系统不会据此重放业务调用。
+
+Go SDK 继续使用 `WithMCPServer` 或 `WithMCPServers`。下面的选项可传入 `appsdk.New`。
+
+```go
+seconds := 120
+option := appsdk.WithMCPServer("catalog", appsdk.MCPConfig{
+    Type:                 appsdk.MCPTypeHTTP,
+    URL:                  "https://example.com/mcp",
+    Timeout:              45,
+    ToolTimeout:          &seconds,
+    DisableStandaloneSSE: true,
+})
+```
+
+SDK 的 HTTP 连接测试、能力详情和列表查询始终跳过独立 GET。运行时开关只影响 Agent 持有的连接。若管理系统单独保存服务配置，需要将新字段传到上述 SDK 选项并重新创建实例。
+
 ### 远程 MCP OAuth
 
 在 `hiagent.json` 的远程 MCP 配置中加入 `"oauth": {}`，即可在服务端发出 Bearer 授权请求时打开本机浏览器。Streamable HTTP 和 SSE 均支持此配置。例如：
